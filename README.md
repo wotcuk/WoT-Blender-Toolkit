@@ -28,22 +28,34 @@ Advanced skeletal modding suite for World of Tanks &amp; BigWorld Engine. Full b
 If you find any bugs in ✅ cases, please be sure to report them. There is no need to report bugs in ❌ cases; they are still under development, and by the time you report them, the version I have will likely have already changed. It is possible that I have already noticed and fixed the bugs in ⚠️ cases, but it is still worth reporting them.
 
 ✅ The 40-byte model (skinned and normal) (import-export-editor)  has been thoroughly tested and works quite stably.
+
 ✅ The WoT file system has been thoroughly tested and is working quite stably. (Not tested at different resolutions) (You need to extract BNK files to resmods before importing them from packs)
+
 ✅ Wot seq editor (import-export-editor) has been thoroughly tested and works quite stably.
 ✅ Vertex color (import-export-editor) and material properties have been thoroughly tested and works quite stably.
+
 ✅  Anim_processed (import-export-editor) has been thoroughly tested and works quite stably.
+
 ✅ Havok (export-editor) has been thoroughly tested and works quite stably.
+
 ⚠️ Since not all shaders are supported, the texture connections for a very small number of models are not fully established.
+
 ⚠️ Except for the 40-byte format, the other vertex formats have not been sufficiently tested.
+
 ⚠️ Wwise and the .bnk editor (including those within sequences and prefabs) have not been sufficiently tested; a simple tree structure works in-game, but 3D audio has not yet been tested.
+
 ❌ VFX and EFF (import-export-editor) are not yet fully working.
+
 ❌ The physical track system in the chassis editor has not been resolved and remains unusable for now.
+
 ❌ Prefab files are extremely complex for blender editor and still lack many bugs and implementations.
+
 ❌ Although the `seq` and `anim_processed` systems are present in the add-on, I haven't had the time to explain them in readme yet.
+
 ❌ Havok import side will be corrected.
 
 *Please feel free to ask if there is any feature you would like to see added or if you have any questions.*
-/---------------------------------------------------------------------------------------------
+
 ## **Version 3.0.0 changes:**
 - New Wot File System on blender File View added.
 - New Wwise sound editor added.
@@ -59,7 +71,6 @@ If you find any bugs in ✅ cases, please be sure to report them. There is no ne
 - A feature has been added to edit files from the Wot file system by unpacking and repacking them via Blender. Please note that not all file types are currently supported, and there may be some bugs—your feedback is appreciated. (Supported formats: .xml, .seq, .prefab, .pyc, .vfx, .vfxbin, .eff, .effbin)
 - Minor bug fixes and overall stability improvements
 - Other features that I haven't mentioned may have been added.
-/---------------------------------------------------------------------------------------------
 ## **How to install:** 
 (The images are from version 2.0, but the installation steps remain the same)
 Download the project files directly as a zip file 
@@ -88,7 +99,10 @@ After turning on the blender, press the N button to open and close the side menu
 
 ![Pasted image 20260402102251](images%20(readme)/Pasted%20image%2020260402102251.png)
 
- ⓘ *The gun part changes live depending on its compatibility with the turret part (the location where the model is called within the .xml file is inside the turret), and since tanks usually have only one hull model (you can't create a hull by searching, except for the Steel Hunter), the information in the skin section is now obtained directly from the .xml file instead of searching through packages. The information in the Available loads section is updated according to the folder where the .model files are located.*![1](Gifs/1.gif)
+ ⓘ *The gun part changes live depending on its compatibility with the turret part (the location where the model is called within the .xml file is inside the turret), and since tanks usually have only one hull model (you can't create a hull by searching, except for the Steel Hunter), the information in the skin section is now obtained directly from the .xml file instead of searching through packages. The information in the Available loads section is updated according to the folder where the .model files are located.*
+ 
+ ![470](Gifs/1.gif)
+
 
 After finding your tank, the models are loaded according to the option you choose from the extra settings: Normal model (the one that is not destroyed and is visible in the game), Havok (to be mentioned later) and Crashed (the destroyed tank model). If you are going to work on a large number of models, I recommend that you do not use the segmented chassis option. If the model you choose has a skin (some skins have the hull in different locations, so only the turret and chassis may be included), you need to select a skin from the skin list. Based on all the above selections, all available LODs within that package file are presented as options. Since LOD0 is the most detailed model, if you are doing a simple operation, I recommend loading and modifying the LOD0 model and exporting it using quick export. And press the LOAD button.Blender may freeze for a while, but this is normal because import and export processes take time. Instead of showing it at the bottom, I moved it to the top of the cursor. After loading your model, you can switch to material mode to see the texture on the tank. Hold down the Z key and select the option at the bottom.
 
@@ -96,7 +110,7 @@ After finding your tank, the models are loaded according to the option you choos
 
 ![Pasted image 20260628204417](images%20(readme)/Pasted%20image%2020260628204417.png)
 
-/---------------------------------------------------------------------------------------
+
 ## 2. Manual import:
 If you are importing a model from a folder instead of a tank directly from the game, simply click File > Import > BigWorld(.model) and select the .model or .visual_processed file. However, for model import, the .primitives_processed file and the .visual or .visual_processed file must be present. Don't worry if the model is at the Earth's origin when you perform a manual import, because whether you load the entire tank model or just a single model, the export code always considers the SceneRoot nodes on the models as the origin. In other words, all the tank's parts are actually located at the Earth's origin; the game combines these parts by moving them from their SceneRoot locations to the positions of nodes like V and Hp_gunJoint.
 
@@ -107,7 +121,7 @@ If you want to quickly export models you've manually imported, like a tank, you 
 ![Pasted image 20260628205114](images%20(readme)/Pasted%20image%2020260628205114.png)
 
 That's all for the model import process.
-/---------------------------------------------------------------------------------------
+
 ## 3. Wot File System (Added in 3.0):
 
 This is a file explorer designed for navigating directly through the game's packages. During import, you can load files directly from the game's packages into the World of Tanks file system without needing to extract them first. Similarly, during export, you can select a file location within the packages, and the tool will automatically recreate that same directory structure inside the `res_mods` folder. Furthermore, by accessing the World of Tanks file system—without needing to perform a formal import or export—you can open files from the game packages or the `res_mods` folder, edit them as text directly within Blender, and save your changes back (text editing DEV have some bugs) It has been created for convenience and does not, in any way, corrupt or damage the game's original package files; any actions such as cutting or deleting will only affect files located within the `res_mods` folder. It has 4 different usage modes:
@@ -175,6 +189,7 @@ This is the simplest type of body; it can contain multiple collision meshes, but
 A keyframed body, much like a static body, is not affected by external forces acting upon it; however, it can exert forces on the objects around it (Other static and keyframed bodies do not affect each other). A keyframed body can have an additional motion profile (which overrides most other properties) as well as an initial velocity (both linear and angular); it maintains this motion until it ceases to exist.
 
 ![700](Gifs/11.gif)
+
 *In the GIF, a model with a dynamic body is created on a static, invisible surface; it is then pushed across this surface using a keyframed body (which features a collision mesh significantly larger than the model's visual representation).*
 ##### Dynamic Body:
 Just as a static body is similar to a keyframed body, a dynamic body is similar to a fracture body. This is a body type created and automatically exported by the Easy Mode. The objects created here are bodies that interact with one another and their environment—whether through static, keyframed, or even fracture-based collision models—and they possess properties such as bouncing. In a dynamic body, just as with static and keyframed bodies, it can be attached to only a single visual bone the other bones become invisible. If you want to create multiple dynamic objects, you need to create multiple bodies; by creating multiple bodies, you can assign different initial velocities. The example is illustrated in the GIFs for the dynamic body and the static body (a "fracture body" was used in the static body example; however, once this body fractures, it behaves like a dynamic body).
@@ -277,7 +292,9 @@ With the relevant visual model selected for export, use File->Export->BigWorld D
 After importing your model, while in object mode, select the part of the tank whose textures you want to edit, go to Texture Paint in the top menu, and paint directly from the UV map on the left or from the tank on the right. Currently, it supports editing AM, GMM, and ANM maps; this may be improved in the future. All texture formats in the game are now supported, and there shouldn't be any export errors (all texture formats are in the code, but I haven't been able to test them all, so please report any errors you find). The only possible difference will be between the Blender rendering and the in-game visuals, as the purpose of textures can change depending on the shaders used. Currently, I've improved the export of normal tank and lighting shaders (other models appear similar to the game, but their animations and animation textures aren't directly imported for editing, for example, the existing heat map texture that makes Ares' cannon glow red when it fires). As explained below, you can see in the game that the green channel of the GMM provides metallic scratches and the red channel provides roughness (my shader code currently cannot reflect the roughness provided by the red channel in Blender). Any changes you make to the AM file will appear in the game as is.
 
 **TEXTURE EDITING** --**VIDEO**--
+
 [![700](https://img.youtube.com/vi/wcC8BO9sDYM/0.jpg)](https://youtu.be/wcC8BO9sDYM)
+
 As you can see in the Video, you can provide transparency to the model by using the red channel of the ANM file, if it is being used. You can enable the red channel of the ANM files by adding a value node to the "BW BOOL PARAMETERS" parameters, naming it alphaTestEnable, and setting its value to 1.0 (to see the effect, directly link the ANM's red channel to Principled BSDF alpha), or by adding a string parameter named: bw_bool_alphaTestEnable to the custom prop section of the material using that texture and writing true inside it. If there is a parameter representing the custom prop section in the shading part, the shading node will be effective; otherwise, the custom prop section will be effective.
 /---------------------------------------------------------------------------------------
 
@@ -290,7 +307,10 @@ As you can see in the Video, you can provide transparency to the model by using 
 The GIF below is 7.30 minutes long, so you might want to refresh the site to watch it from the beginning. It's so long because I'm explaining weight painting. In summary, when you paint vertex groups, their names must absolutely include BlendBone. After painting the vertex groups, you need to add the bones to which these vertices will be attached. These bones must have the same name as the vertex groups and must be a child (within/subgroup) of the Scene Root. If you want one bone to move with another, for example: If I were to place another movable model on top of the existing model (double-barreled gun), I would need to assign another bone as a child to 1_BlendBone, which is the bone of the original model. If I did this, the new object on top of the gun would move with the gun.
 
 **ADDING BONE TO THE MODEL** --**VIDEO**--
+
+
 [![700](https://img.youtube.com/vi/GtIkKuneeGE/0.jpg)](https://youtu.be/GtIkKuneeGE)
+
 
 To perform the test I did in exposure mode, the mesh needs to have the Armature Modifier. Normally you don't need to do this, but as I said at the beginning, if you're building the structure from scratch, you'll have to add it yourself.
 
@@ -304,7 +324,9 @@ I didn't do a very good job with the bone painting(vertex weight painting) becau
 The movement in the x-y-z axes in Blender is the same as the movement in the game (without reverse transformations and rotations (rotation wouldn't be a problem if there weren't transition zones; for example, in my case, only the wires of the weapon are damaged, not the body and tips)). If I had done the bone staining correctly (without the transition), the flexibility of the cable during rotations would have been more realistic.
 
  **TESTING WITHOUT ROTATION AXIS** --**VIDEO**--
+ 
 [![700](https://img.youtube.com/vi/VHPU0T6ZnWE/0.jpg)](https://youtu.be/VHPU0T6ZnWE)
+
 
 I haven't yet found a solution for the reverse transform, but I plan to in the future. I'll probably create something like a reverse transformation system for bones called BlendBoneR.
 /---------------------------------------------------------------------------------------
@@ -320,13 +342,14 @@ Additionally, there's an advanced overrides panel at the bottom; I strongly advi
 ![Pasted image 20260703031827](images%20(readme)/Pasted%20image%2020260703031827.png)
 
 Files and textures are automatically exported to the game's res_mods folder. The export path is set according to the location you entered in the bw_export_base_path section (e.g. vehicles/american/A179_Black_Rock/normal/), and the folders are created accordingly.
-/---------------------------------------------------------------------------------------
 
 ## 8. Manual Export and Vertex Colors (Still same at 3.0)
 Currently, all models that can be imported can be exported except for minor errors during export, but since I haven't fully coded the shaders in Blender yet, you may not get the exact same look as in the game. This is because the node connections of the shaders are very variable; for example, the weapon skin added for Tier 11 tanks (I will give an example of this later) moves on its own due to the wind. My code makes node connections like GMM AM, but the vertex colors in this file affect the movement of the vertices, so a special node structure needs to be created. (The appearance is the same as in the game, but the ripple effect is not yet simulated with shaders in Blender. (I created a special folder for shaders; if you want to help me improve the code, you can write and share code that makes node connections for a specific shader, because there are 170 different shaders for models in the game, but about 30-40 of them have different properties)). I made node connections for the lighting models; don't forget to select the lighting option in manual export, this is a template. You can also edit the vertex colors in the lighting models and change the parameters in the shading section. There's a big visual difference compared to the previous version because I adjusted the light shader, but for now I'm ignoring parameters like double-sided (you can change the parameter, it won't make a difference in Blender but it will in the game).
 
 **LIGHT MODELS** --**VIDEO**--
+
 [![700](https://img.youtube.com/vi/kCu0mZIoNOQ/0.jpg)](https://youtu.be/kCu0mZIoNOQ)
+
 
 What I mean by "Vertex format" is that it modifies both the .visual file and the contents of the packaged file (primitives_processed). If your model has vertex color, the color data will be written to the .primitives file, even if it's in a standard tank or under simple lighting.
 
@@ -336,7 +359,9 @@ If the location where you export the file is a tool location within Resmods, the
 
 
 **AN EXAMPLE (Still same at 3.0)** --**VIDEO**--
+
 [![700](https://img.youtube.com/vi/lD4EDpiWikk/0.jpg)](https://youtu.be/lD4EDpiWikk)
+
 
 Now I will explain the models affected by wind, using a gun sleeve as an example. Vertex colors determine which areas will be affected, while animation parameters provide information on how much the wind will cause the waves to ripple. As far as I know, currently only the first two of the four parameters (vector4) are functional.
 
@@ -346,7 +371,9 @@ Now I will explain the models affected by wind, using a gun sleeve as an example
 Currently, my addon has some features that aren't working correctly, like .eff, and .vfx files. I'm not planning on improving these further because Blender doesn't seem to be a suitable environment for it (simulating what a shader does with geometry nodes causes extremely low FPS in Blender). I recommend using Unified Editor for improving these things; maybe I can improve the .vfx part more, but I don't know about the others. Another feature I haven't mentioned is using Blender within World of Tanks. I developed this, but it's incomplete because I couldn't transfer the Blender controls (keyboard) from the game to Blender. I mirrored the Blender window to the game using DirectX hooking, but since this project isn't finished, I won't share the DLL code yet, so don't use the WotLiveSandBox button (under the window menu) in Blender.
 
 **OTHERS** --**VIDEO**--
+
 [![700](https://img.youtube.com/vi/uqZqjg9y53s/0.jpg)](https://youtu.be/uqZqjg9y53s)
+
 ## 9. Wwise Editor(Added in 3.0):
 It can be used in both prefab and .seq files (to add audio to animations), or it can directly create, import, and export .bnk files. A tree structure was used to make the structure understandable. You can create a new bnk file with Shift+A or import a sound bank or BNK file from the game (importing a file from the game might slow down Blender if it's too large). Seq and prefab have bnk creation menus; they use the Wwise editor. In the Wwise editor, you can add and delete logic, and add sound for selected logic from the AUDIO section. If you don't want to deal with the tree, you can automatically create the tree using ready-made profiles (presets) (you need to add the sounds first).
 
