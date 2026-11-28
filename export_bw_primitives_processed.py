@@ -40,7 +40,7 @@ class BigWorldModelExporterProcessed:
 
         for mat_id, mat in enumerate(export_obj.data.materials):
             primitives_group['groups'][mat_id] = {
-                'name': os.path.splitext(mat.name)[0],
+                'name': str(getattr(mat, 'wot_material_identifier', '') or mat.get('bw_material_identifier', '') or os.path.splitext(mat.name)[0]),
                 'id': mat_id,
                 'fx': mat.BigWorld_Shader_Path,
                 'normalMap': mat.BigWorld_normalMap,

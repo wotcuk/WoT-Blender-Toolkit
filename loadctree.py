@@ -12,9 +12,9 @@ from bpy_extras.image_utils import load_image  # type: ignore
 # local imports
 from .TreesReader import TreesReader
 from .common.consts import VERBOSE_VALIDATE
-
-
 from .common.blender_compat import input_socket, output_socket
+
+
 logger = logging.getLogger(__name__)
 
 

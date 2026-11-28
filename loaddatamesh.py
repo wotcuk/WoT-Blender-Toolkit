@@ -3,7 +3,7 @@
 
 # imports
 import logging
-from struct import unpack
+from struct import unpack, pack
 
 # blender imports
 from mathutils import Vector  # type: ignore
@@ -120,6 +120,12 @@ class LoadDataMesh:
             UNPACK_FORMAT = "<3fI2f8B2I"
             is_skinned = True
 
+        elif vertexFormat == "set3/xyznuvitbpc":
+            # Rigid skinning: one float32 matrix-palette index (bone * 3).
+            SIZE = 36
+            UNPACK_FORMAT = "<3fI2fI2I"
+            is_skinned = True
+
         elif vertexFormat == "set3/xyznuvtbpc":
             SIZE = 32
             UNPACK_FORMAT = "<3fI2f2I"
@@ -159,6 +165,23 @@ class LoadDataMesh:
                     (x, z, y, n, u, v, *bone_raw, t, bn) = unpack(UNPACK_FORMAT, self.__pfile.read(SIZE))
                     IIIWW = tuple(bone_raw) 
                 
+                elif SIZE == 36:
+                    # Read the index as bits so both native float32 and old
+                    # addon uint8 + three zero padding bytes can be recognized.
+                    (x, z, y, n, u, v, index_bits, t, bn) = unpack(UNPACK_FORMAT, self.__pfile.read(SIZE))
+                    index_value = unpack("<f", pack("<I", index_bits))[0]
+                    if index_bits <= 255 and index_bits % 3 == 0:
+                        # Legacy addon output (also covers float32 zero).
+                        raw_index = index_bits
+                    elif (index_value >= 0 and index_value <= 16777216
+                          and index_value.is_integer() and index_value % 3 == 0):
+                        raw_index = int(index_value)
+                    else:
+                        raise ValueError(f"Invalid rigid-skin bone index at vertex {i}: {index_value!r} (0x{index_bits:08x})")
+                    # Existing importers understand this internal 8-element
+                    # tuple. It is not a byte buffer: indices can exceed 255.
+                    IIIWW = (raw_index, 0, 0, 0, 0, 0, 0, 255)
+
                 elif SIZE == 37:
                     # Parse 5 bytes for legacy bone structure
                     (x, z, y, n, u, v, *bone_raw, t, bn) = unpack(UNPACK_FORMAT, self.__pfile.read(SIZE))

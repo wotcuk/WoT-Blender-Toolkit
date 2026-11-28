@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
-
 from ..common.blender_compat import material_output_node, principled_bsdf_node, socket_by_identifier
+
 CUSTOM_PREFIX = "LightOnly__"
 
 

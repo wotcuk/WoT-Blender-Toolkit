@@ -13,8 +13,9 @@ from .common import utils_AsVector
 from .common.consts import visual_property_descr_dict, VERBOSE_VALIDATE
 from .loaddatamesh import LoadDataMesh
 from .file_finder import WoTFileFinder 
-
 from .common.blender_compat import input_socket, output_socket
+from .wot_material_state import set_texture_metadata, sync_material_schema
+
 logger = logging.getLogger(__name__)
 
 # --- UTILS ---
@@ -76,83 +77,87 @@ def create_armature_from_nodes(col, elem, armature_name):
     return arm_obj
 
 def load_image_safe(path_str, base_path, finder, context, is_data=False):
-    clean_path = path_str.replace("\\", "/").strip("/")
-    
-    fpath = finder.find(clean_path, str(base_path), clean_path, context_pkg=context.get('last_pkg'))
-            
-    if not fpath:
-        write_to_blender_text(f"[Warning] Texture not found: {clean_path}")
-        return None
+    """Import a DDS preview without depending on a deleted OS temp file.
 
+    WoT resources are identified by their FULL virtual path, not their basename:
+    different models can have ``detail_AM.dds`` in unrelated directories.
+    The returned Blender image is packed before its private conversion stage is
+    deleted. Its source .dds is still recorded on the material separately.
+    """
+    clean_path = str(path_str or '').replace('\\', '/').strip('/')
+    if not clean_path:
+        return None
+    resource_key = clean_path.casefold()
+    try:
+        fpath = finder.find(clean_path, str(base_path), clean_path,
+                            context_pkg=context.get('last_pkg'))
+    except Exception as exc:
+        write_to_blender_text('[Warning] Texture lookup failed: %s (%s)' % (clean_path, exc))
+        return None
+    if not fpath:
+        write_to_blender_text('[Warning] Texture not found: %s' % clean_path)
+        return None
     if finder.last_found_pkg:
         context['last_pkg'] = finder.last_found_pkg
 
-    fname = os.path.basename(fpath)
-    fname_tga = fname.replace(".dds", ".tga").replace(".DDS", ".tga")
-    fname_png = fname.replace(".dds", ".png").replace(".DDS", ".png")
-    
     try:
-        # Önce Blender'da yüklü mü diye hem TGA hem PNG için kontrol et
-        for existing_fname in [fname_tga, fname_png]:
-            if existing_fname in bpy.data.images:
-                img = bpy.data.images[existing_fname]
-                if img.size[0] > 0 and img.size[1] > 0:
-                    return img
-                else:
-                    bpy.data.images.remove(img) 
+        # Never reuse an image solely by its TGA basename. In particular,
+        # different prefab models often contain identically named textures.
+        for image in bpy.data.images:
+            try:
+                if (str(image.get('bw_wot_texture_path', '')).casefold() == resource_key
+                        and image.size[0] > 0 and image.size[1] > 0):
+                    if is_data:
+                        image.colorspace_settings.name = 'Non-Color'
+                    return image
+            except (ReferenceError, RuntimeError, AttributeError, TypeError):
+                continue
 
-        temp_dir = tempfile.gettempdir()
-        texconv_path = os.path.join(os.path.dirname(__file__), "texconv.exe") 
-        
-        img = None
-        
-        # 1. DENEME: Asıl tercih edilen TGA formatı
-        try:
-            subprocess.run(
-                [texconv_path, "-ft", "tga", "-o", temp_dir, "-y", fpath],
-                check=True,
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            temp_path = os.path.join(temp_dir, fname_tga)
-            img = bpy.data.images.load(temp_path)
-            img.pack()
-            
-            try:
-                os.remove(temp_path)
-            except:
-                pass
-                
-        except subprocess.CalledProcessError as sub_err_tga:
-            write_to_blender_text(f"[Info] TGA conversion failed for {fname}, falling back to PNG...")
-            
-            # 2. DENEME (FALLBACK): TGA çöktüyse gradyan haritaları için PNG dene
-            try:
-                subprocess.run(
-                    [texconv_path, "-ft", "png", "-o", temp_dir, "-y", fpath],
-                    check=True,
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                )
-                temp_path = os.path.join(temp_dir, fname_png)
-                img = bpy.data.images.load(temp_path)
-                img.pack()
-                
+        texconv_path = os.path.join(os.path.dirname(__file__), 'texconv.exe')
+        filename = os.path.basename(fpath)
+        stem = os.path.splitext(filename)[0]
+        # Each conversion has its own directory. Do not overwrite a preview
+        # while another imported material still references its source.
+        with tempfile.TemporaryDirectory(prefix='wot_tex_preview_') as temp_dir:
+            failures = []
+            for extension in ('tga', 'png'):
                 try:
-                    os.remove(temp_path)
-                except:
-                    pass
-                    
-            except subprocess.CalledProcessError as sub_err_png:
-                write_to_blender_text(f"[Error] Both TGA and PNG conversion failed for {fname}. TGA Error: {sub_err_tga}")
-                return None
-            
-        if img and is_data: 
-            img.colorspace_settings.name = 'Non-Color'
-            
-        return img
-        
-    except Exception as e:
-        write_to_blender_text(f"[Error] General Texture load error: {fname} ({e})")
-        return None
+                    subprocess.run(
+                        [texconv_path, '-ft', extension, '-o', temp_dir, '-y', fpath],
+                        check=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                    )
+                    temp_path = os.path.join(temp_dir, stem + '.' + extension)
+                    if not os.path.isfile(temp_path):
+                        raise FileNotFoundError('texconv did not produce ' + temp_path)
+                    image = bpy.data.images.load(temp_path, check_existing=False)
+                    try:
+                        image.pack()
+                        if not image.packed_file:
+                            raise RuntimeError('Blender did not pack image data')
+                        image['bw_wot_texture_path'] = clean_path
+                        # The TGA/PNG preview exists only inside this temporary
+                        # directory; leaving filepath pointing there makes
+                        # File > External Data > Pack Resources fail later.
+                        image.filepath = ''
+                        if is_data:
+                            image.colorspace_settings.name = 'Non-Color'
+                        return image
+                    except Exception:
+                        try:
+                            bpy.data.images.remove(image)
+                        except Exception:
+                            pass
+                        raise
+                except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+                    failures.append('%s: %s' % (extension.upper(), exc))
+            write_to_blender_text('[Error] Texture conversion failed: %s (%s)' %
+                                  (clean_path, '; '.join(failures)))
+    except Exception as exc:
+        write_to_blender_text('[Error] General Texture load error: %s (%s)' %
+                              (clean_path, exc))
+    return None
+
+
 def process_material_textures(mat, props_xml, base_path, finder, context, has_vertex_color=False, vcol_name="BPVScolour"):
     try:
         # --- %100 TÜM FORMATLARI İÇEREN Gelişmiş DDS DEDEKTÖRÜ (TARAMA RAPORUNA GÖRE GÜNCELLENDİ) ---
@@ -246,6 +251,7 @@ def process_material_textures(mat, props_xml, base_path, finder, context, has_ve
         
         tex_files = {} 
         extra_props = {}
+        texture_formats = {}
         
         for prop in props_xml:
             if prop.find("Texture") is not None:
@@ -267,7 +273,7 @@ def process_material_textures(mat, props_xml, base_path, finder, context, has_ve
                 clean_path = val.replace("\\", "/").strip("/")
                 fpath = finder.find(clean_path, str(base_path), clean_path, context_pkg=context.get('last_pkg'))
                 if fpath:
-                    mat[f"bw_dds_format_{exact_name}"] = get_dds_format(fpath)
+                    texture_formats[exact_name] = get_dds_format(fpath)
 
             if exact_name:
                 if prop.find("Vector4") is not None:
@@ -394,18 +400,19 @@ def process_material_textures(mat, props_xml, base_path, finder, context, has_ve
                 "ao", "mask", "id", "detail", "depth"
             ])
             img = load_image_safe(p_val, base_path, finder, context, is_data=is_data)
+            vn = nodes.new('ShaderNodeTexImage')
             if img:
-                vn = nodes.new('ShaderNodeTexImage')
                 vn.image = img
-                vn.label = p_name
-                vn.name = p_name
-                try:
-                    vn.extension = 'REPEAT'
-                except Exception:
-                    pass
-                _set_node_color(vn, (0.55, 0.24, 0.85))
-                _put_in_frame(vn, frame_tex, (40, rel_y))
-                rel_y -= 320
+            vn.label = p_name
+            vn.name = p_name
+            try:
+                vn.extension = 'REPEAT'
+            except Exception:
+                pass
+            _set_node_color(vn, (0.55, 0.24, 0.85))
+            _put_in_frame(vn, frame_tex, (40, rel_y))
+            set_texture_metadata(mat, p_name, p_val, texture_formats.get(p_name, ''))
+            rel_y -= 320
 
         # 5. Vector4 node'ları: iç içe frame yok.
         # Her Vector4 satırında solda .xyz, sağda .w durur.
@@ -469,7 +476,7 @@ def process_material_textures(mat, props_xml, base_path, finder, context, has_ve
             _set_node_color(vcol, (0.25, 0.55, 1.0))
 
         # --- İLGİLİ SHADER SCRIPTINI ÇAĞIR ---
-        fx_name = mat.get("bw_custom_fx", "").lower()
+        fx_name = str(getattr(mat, "BigWorld_Shader_Path", "") or "").lower()
         
         try:
             from .shaders.shader_registry import SHADER_SCRIPT_MAP
@@ -492,21 +499,41 @@ def process_material_textures(mat, props_xml, base_path, finder, context, has_ve
                 
         except Exception as shader_err:
             write_to_blender_text(f"[Shader Registry Error] {fx_name} için hata: {shader_err}")
+
+        # A shader-specific setup failure must never leave an otherwise valid
+        # imported model completely white.  Keep the original parameter/texture
+        # nodes, but guarantee a conservative diffuse preview when Base Color is
+        # still unconnected.  This is especially important for nested SEQ models
+        # whose uncommon hangar shaders may not have a dedicated registry script.
+        try:
+            base_socket = input_socket(bsdf, 'Base Color', index=0)
+            if base_socket is not None and not bool(getattr(base_socket, 'is_linked', False)):
+                diff = nodes.get('diffuseMap')
+                if diff is None:
+                    candidates = [n for n in nodes if getattr(n, 'bl_idname', '') == 'ShaderNodeTexImage']
+                    preferred = [n for n in candidates if any(k in str(getattr(n, 'name', '')).lower() for k in ('diffuse', 'albedo', 'basecolor', 'base_color'))]
+                    diff = preferred[0] if preferred else (candidates[0] if candidates else None)
+                if diff is not None:
+                    links.new(output_socket(diff, 'Color', index=0), base_socket)
+                    write_to_blender_text(f"[Shader Fallback] Connected diffuse preview for {mat.name} ({fx_name})")
+        except Exception as fallback_err:
+            write_to_blender_text(f"[Shader Fallback Error] {mat.name}: {fallback_err}")
+
+        try:
+            mat.wot_material_initialized = True
+            sync_material_schema(mat, cleanup_orphans=False)
+        except Exception as sync_err:
+            write_to_blender_text(f"[WoT Material Sync Error] {mat.name}: {sync_err}")
             
     except Exception as e: 
         write_to_blender_text(f"[Error] Material Node Error: {e}")
 
 # --- MAIN ---
-def load_bw_primitive_textured(col: bpy.types.Collection, model_filepath: Path, import_empty: bool = False, finder=None, context=None):
+def load_bw_primitive_textured(col: bpy.types.Collection, model_filepath: Path, import_empty: bool = False, finder=None, context=None, isolate_materials: bool = True):
     write_to_blender_text("=== SMART RESOLVER IMPORT (V11) ===", clear=True)
     
     if finder is None: finder = WoTFileFinder()
     if context is None: context = {'last_pkg': None}
-
-    # Materials are shared only inside this one model import. A second tank
-    # always gets its own Blender material datablocks even when WoT uses the
-    # same material identifier.
-    material_cache = {}
     
     try:
         model_xml = smart_xml_read(model_filepath)
@@ -541,6 +568,13 @@ def load_bw_primitive_textured(col: bpy.types.Collection, model_filepath: Path, 
         if not visual: return {"CANCELLED"}
 
         root_empty_ob = None
+        # Sequence/prefab imports may load several models whose BigWorld material
+        # identifiers are intentionally generic (for example s_nd0_skinned).
+        # Reusing bpy.data.materials globally makes a later model clear/rebuild
+        # the node tree of an earlier one.  Keep one cache per model import when
+        # isolation is requested, while preserving the original identifier in a
+        # custom property for SEQ material-track lookup/export.
+        isolated_material_cache = {}
         for rs in visual.findall("renderSet"):
             # 1. Shader TAWSO (Skinned) mu istiyor?
             tawso = rs.find("treatAsWorldSpaceObject")
@@ -603,30 +637,30 @@ def load_bw_primitive_textured(col: bpy.types.Collection, model_filepath: Path, 
             for i, pg in enumerate(dm.PrimitiveGroups):
                 pgv = next((v for v in rs.findall("geometry/primitiveGroup") if int(v.text) == i), None)
                 mn = pgv.findtext("material/identifier").strip() if pgv is not None else f"mat_{i}"
-                material = material_cache.get(mn)
-                if material is None:
-                    material = bpy.data.materials.new(mn)
-                    # Blender may display .001/.002, but export must keep the
-                    # exact WoT identifier from the source visual.
-                    material["wot_source_material_identifier"] = mn
-                    material_cache[mn] = material
+                if isolate_materials:
+                    material = isolated_material_cache.get(mn)
+                    if material is None:
+                        material = bpy.data.materials.new(mn)
+                        isolated_material_cache[mn] = material
+                else:
+                    material = bpy.data.materials.get(mn) or bpy.data.materials.new(mn)
+                try:
+                    material.wot_material_identifier = mn
+                    material.wot_material_initialized = True
+                except Exception:
+                    pass
                 bmesh.materials.append(material)
                 
                 if pgv is not None:
                     fx_node = pgv.find("material/fx")
-                    material["bw_custom_fx"] = fx_node.text.strip() if fx_node is not None else "shaders/std_effects/PBS_tank_skinned.fx"
-                    
+                    try:
+                        material.BigWorld_Shader_Path = fx_node.text.strip() if fx_node is not None else "shaders/std_effects/PBS_tank_skinned.fx"
+                    except Exception:
+                        pass
                     props = pgv.findall("material/property")
-                    for prop in props:
-                        prop_name = prop.text.strip() if prop.text else ""
-                        if not prop_name: continue
-                        for child in prop:
-                            tag = child.tag
-                            val = child.text.strip() if child.text else ""
-                            if tag == "Texture":
-                                material[f"bw_tex_{prop_name}"] = val
-                            elif tag in ["Bool", "Int", "Float", "Vector4"]:
-                                material[f"bw_{tag.lower()}_{prop_name}"] = val
+                    # The .visual values are converted to typed shader nodes by
+                    # process_material_textures().  Do not duplicate them as
+                    # visible material Custom Properties.
                     process_material_textures(material, props, str(model_filepath.parent), finder, context, has_vertex_color=hv, vcol_name=vn)
                     
                 s_i = pg["startIndex"] // 3
@@ -635,6 +669,7 @@ def load_bw_primitive_textured(col: bpy.types.Collection, model_filepath: Path, 
 
             bmesh.validate(); bmesh.update()
             ob = bpy.data.objects.new(mesh_name, bmesh); col.objects.link(ob)
+            ob["wot_model_mesh"] = True
             ob["bw_renderSet_tawso"] = bool(is_tawso)
             if rs.find("treatAsWorldSpaceObject") is not None and "true" in rs.findtext("treatAsWorldSpaceObject").lower():
                 if dm.bones_info:
@@ -645,10 +680,21 @@ def load_bw_primitive_textured(col: bpy.types.Collection, model_filepath: Path, 
                             if w > 0 and (ri // 3) < len(barr): barr[ri//3]["g"].add([vi], w/255.0, "ADD")
             
             if import_empty and visual.find("node") is not None:
-                if root_empty_ob is None: root_empty_ob = create_armature_from_nodes(col, visual.findall("node")[0], model_filepath.stem)
+                if root_empty_ob is None:
+                    root_empty_ob = create_armature_from_nodes(col, visual.findall("node")[0], model_filepath.stem)
+                    root_empty_ob["wot_model_root"] = True
+                    root_empty_ob["bw_model_source_path"] = os.path.abspath(str(model_filepath))
+                    root_empty_ob["bw_model_resource_path"] = str(model_filepath).replace("\\", "/")
+                    root_empty_ob["bw_export_filename"] = model_filepath.stem
                 ob.parent = root_empty_ob
                 ob.modifiers.new(type='ARMATURE', name="Armature").object = root_empty_ob
 
+        if root_empty_ob is not None:
+            root_empty_ob["wot_model_root"] = True
+            root_empty_ob["bw_model_source_path"] = os.path.abspath(str(model_filepath))
+            if not str(root_empty_ob.get("bw_model_resource_path", "") or ""):
+                root_empty_ob["bw_model_resource_path"] = str(model_filepath).replace("\\", "/")
+            root_empty_ob["bw_export_filename"] = model_filepath.stem
         return {"FINISHED"}
     except Exception:
         write_to_blender_text(f"[Critical Error] {traceback.format_exc()}")

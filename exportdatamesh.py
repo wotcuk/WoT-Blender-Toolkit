@@ -67,13 +67,17 @@ class ExportDataMesh:
         else:
             final_pos, final_norm, final_tang, final_binorm = pos, norm, tang, binorm
             
-        bw_pos = (final_pos[0], final_pos[2], final_pos[1])
-        bw_norm = Vector((final_norm[0], final_norm[2], final_norm[1])).normalized() if hasattr(final_norm, "x") else None
+        # Dynamic HKT uses the Havok native (X,Z,-Y) frame, ordinary visual
+        # export retains its established (X,Z,Y) binary representation.
+        hkt_native = self.coordinate_mode == "HKT_NATIVE"
+        sign = -1 if hkt_native else 1
+        bw_pos = (final_pos[0], final_pos[2], sign * final_pos[1])
+        bw_norm = Vector((final_norm[0], final_norm[2], sign * final_norm[1])).normalized() if hasattr(final_norm, "x") else None
         norm_packed = self._pack_normal_int(bw_norm)
         tang_packed = binorm_packed = 0x808080
         
         if hasattr(final_tang, "x") and hasattr(final_binorm, "x"):
-            bw_tang = Vector((final_tang[0], final_tang[2], -final_tang[1])).normalized() 
+            bw_tang = Vector((final_tang[0], final_tang[2], final_tang[1] if self.coordinate_mode == "HKT_VISUAL" else -final_tang[1])).normalized() 
             bw_binorm = bw_norm.cross(bw_tang).normalized()
             tang_packed = self._pack_normal_int(bw_tang)
             binorm_packed = self._pack_normal_int(bw_binorm)
@@ -101,7 +105,7 @@ class ExportDataMesh:
     def _pack_xyznuvpc(self, v): return pack('<3fI2f', *v[:6])
     def _pack_xyznuviiiwwpc(self, v): return pack('<3fI2f8B', *v[:6], *v[6:14])
     def _pack_xyznuvtbpc(self, v): return pack('<3fI2f2I', *v[:6], v[14], v[15])
-    def _pack_xyznuvitbpc(self, v): return pack('<3fI2fB3b2I', *v[:6], v[6], 0, 0, 0, v[14], v[15])
+    def _pack_xyznuvitbpc(self, v): return pack('<3fI2ff2I', *v[:6], float(v[6]), v[14], v[15])
     def _pack_xyznuviiiwwtbpc(self, v): return pack('<3fI2f8B2I', *v[:6], *v[6:14], v[14], v[15])
 
     def export(self):

@@ -1,55 +1,18 @@
 import os
 import subprocess
+import tempfile
 from struct import pack
 from xml.dom.minidom import getDOMImplementation
 from .exportdatamesh import ExportDataMesh 
 from .common.blender_compat import input_socket
+from .wot_material_state import (
+    collect_visual_properties as collect_wot_visual_properties,
+    image_name_to_dds as wot_image_name_to_dds,
+    texture_export_info as wot_texture_export_info,
+)
 import bpy
 import math
 from mathutils import Vector, Matrix, Euler
-
-
-def _wot_export_material_identifier(material, fallback):
-    """Keep the exact WoT identifier and never leak Blender's .001 suffix."""
-    if material is None:
-        return fallback
-    try:
-        source_identifier = material.get("wot_source_material_identifier", "")
-    except Exception:
-        source_identifier = ""
-    if source_identifier:
-        return str(source_identifier)
-
-    # Backward compatibility for old .blend files imported before this fix.
-    name = str(material.name)
-    base, dot, suffix = name.rpartition(".")
-    if dot and len(suffix) == 3 and suffix.isdigit():
-        return base
-    return name
-
-
-def _save_image_for_dds(img, filepath, file_format):
-    """Save Image pixels without Scene/Render color-management transforms."""
-    old_format = getattr(img, "file_format", None)
-    old_filepath_raw = getattr(img, "filepath_raw", None)
-    try:
-        img.file_format = file_format
-        try:
-            img.save(filepath=filepath, save_copy=True)
-        except TypeError:
-            img.filepath_raw = filepath
-            img.save()
-    finally:
-        try:
-            if old_format is not None:
-                img.file_format = old_format
-        except Exception:
-            pass
-        try:
-            if old_filepath_raw is not None:
-                img.filepath_raw = old_filepath_raw
-        except Exception:
-            pass
 VERTEX_SHADER_MAP = {
     "set3/xyznuviiiwwpc": [
         "shaders/std_effects/lightonly_skinned.fx",
@@ -260,11 +223,17 @@ def get_universal_config(obj, export_path, export_info):
     normalized_path = export_path.replace('\\', '/')
     game_rel_dir = ""
     
-    match = re.search(r'/(vehicles|gfx|spaces|content|gui|particles|speedtree|system)/(.*)', normalized_path)
-    if match:
-        game_rel_dir = match.group(1) + '/' + os.path.dirname(match.group(2))
+    override_rel_dir = str(export_info.get("wot_game_rel_dir_override", "") or "").strip().replace('\\', '/').strip('/')
+    if "wot_bundle_resource_dir" in export_info:
+        game_rel_dir = export_info["wot_bundle_resource_dir"]
+    elif override_rel_dir:
+        game_rel_dir = override_rel_dir
     else:
-        game_rel_dir = os.path.basename(os.path.dirname(normalized_path))
+        match = re.search(r'/(vehicles|gfx|spaces|content|gui|particles|speedtree|system)/(.*)', normalized_path)
+        if match:
+            game_rel_dir = match.group(1) + '/' + os.path.dirname(match.group(2))
+        else:
+            game_rel_dir = os.path.basename(os.path.dirname(normalized_path))
 
     tank_base_path = game_rel_dir
     tank_pure_name = user_filename
@@ -286,20 +255,33 @@ def _strip_blender_suffix(name):
 
 
 def _image_name_to_dds_name(img):
-    """Blender image adını güvenli şekilde .dds basename'e çevirir."""
-    name = ""
-    try:
-        if img.filepath:
-            name = os.path.basename(bpy.path.abspath(img.filepath))
-    except Exception:
-        pass
-    if not name:
-        name = getattr(img, "name", "") or ""
-    name = _strip_blender_suffix(os.path.basename(name))
-    root, ext = os.path.splitext(name)
-    if ext.lower() in [".png", ".tga", ".bmp", ".jpg", ".jpeg", ".webp", ".dds"]:
-        return root + ".dds"
-    return name + ".dds" if name else ""
+    """Use the current Blender Image name as the DDS filename source."""
+    return wot_image_name_to_dds(img)
+
+
+def _model_output_resource_dir(model_filepath):
+    """Return the WoT resource directory represented by the model output folder.
+
+    Example:
+        .../res_mods/2.4.0.2/jets/proto.temp_model -> jets
+
+    Outside a res/res_mods tree we deliberately return an empty string so an
+    arbitrary desktop folder name is never serialized into the .visual.
+    """
+    folder = os.path.abspath(os.path.dirname(str(model_filepath or ''))).replace('\\', '/')
+    low = folder.lower()
+    marker = '/res_mods/'
+    if marker in low:
+        idx = low.index(marker)
+        rest = folder[idx + len(marker):].strip('/')
+        parts = rest.split('/') if rest else []
+        # First component after res_mods is the game version folder.
+        return '/'.join(parts[1:]).strip('/') if len(parts) >= 2 else ''
+    marker = '/res/'
+    if marker in low:
+        idx = low.index(marker)
+        return folder[idx + len(marker):].strip('/')
+    return ''
 
 
 def _parse_bw_visual_key(key):
@@ -606,16 +588,25 @@ def get_visual_property_value(mat, prop_name, prop_type):
     return None
 
 
+def _bigworld_material_identifier(mat, fallback=""):
+    """Return the serialized WoT material id, independent of Blender .001 suffixes."""
+    if mat is None:
+        return str(fallback or "")
+    try:
+        source_id = str(getattr(mat, "wot_material_identifier", "") or "").strip()
+        if not source_id:
+            source_id = str(mat.get("bw_material_identifier", "") or "").strip()
+        if source_id:
+            return source_id
+    except Exception:
+        pass
+    return str(getattr(mat, "name", "") or fallback)
+
+
 def collect_visual_properties_from_custom_props(mat):
-    """Visual XML'e yazılacak property listesini sadece bw_* custom prop şemasından üretir."""
-    props_to_write = {}
-    if not mat:
-        return props_to_write
-    for prop_name, prop_type in _iter_bw_visual_props(mat):
-        val = get_visual_property_value(mat, prop_name, prop_type)
-        if val is not None:
-            props_to_write[prop_name] = (prop_type, val)
-    return props_to_write
+    """Compatibility name: properties now come directly from WoT parameter nodes."""
+    return collect_wot_visual_properties(mat)
+
 
 # --- VISUAL PROPERTY DEFINITIONS ---
 try:
@@ -670,7 +661,10 @@ def set_nodes(nodes, elem, doc):
 def get_real_mesh_objects(selected_objs):
     if not selected_objs: return []
     if not isinstance(selected_objs, list): selected_objs = [selected_objs]
-    return [o for o in selected_objs if hasattr(o, 'type') and o.type == 'MESH']
+    return [o for o in selected_objs if hasattr(o, 'type') and o.type == 'MESH' and not o.get('hk_easy_box') and not o.get('wot_havok_editor_node')]
+
+def visual_export_bone_palette(mesh_objs):
+    return sorted({vg.name for ob in get_real_mesh_objects(mesh_objs) for vg in ob.vertex_groups if 'blendbone' in vg.name.lower()},reverse=True)
 
 def get_armature(mesh_objs):
     for obj in mesh_objs:
@@ -685,23 +679,23 @@ def get_pose_bone_matrix(arm_obj, bone_name):
     return None
 
 # --- IMAGE TO DDS CONVERTER (HYBRID) ---
-def convert_to_dds(img_path, format_arg="BC1_UNORM"):
+def convert_to_dds(img_path, format_arg="BC1_UNORM", output_dir=None):
+    """Convert a staged image to DDS without deleting user/export files."""
     addon_dir = os.path.dirname(__file__)
     texconv_path = os.path.join(addon_dir, "texconv.exe")
-    
+    output_dir = os.path.abspath(output_dir or os.path.dirname(img_path))
+
     if not os.path.exists(texconv_path):
         print(f"[Warning] texconv.exe not found! Leaving as original: {img_path}")
         return False
-        
+
     try:
+        os.makedirs(output_dir, exist_ok=True)
         subprocess.run(
-            [texconv_path, "-f", format_arg, "-sepalpha", "-y", "-o", os.path.dirname(img_path), img_path],
+            [texconv_path, "-f", format_arg, "-sepalpha", "-y", "-o", output_dir, img_path],
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
             check=True
         )
-        
-        if os.path.exists(img_path):
-            os.remove(img_path)
         return True
     except Exception as e:
         print(f"[Error] DDS Conversion Failed ({img_path}) ile Format: {format_arg}: {e}")
@@ -714,11 +708,16 @@ class BigWorldModelExporter:
         
         FORCED_FILENAME, TEXTURE_BASENAME, TANK_BASE_PATH, GAME_REL_DIR = get_universal_config(mesh_objs[0], model_filepath, export_info)
         
-        all_bone_names = set()
-        for o in mesh_objs:
-            for vg in o.vertex_groups:
-                if "blendbone" in vg.name.lower(): all_bone_names.add(vg.name)
-        bone_palette = sorted(list(all_bone_names), reverse=True)
+        hkt_palette = export_info.get("wot_hkt_palette")
+        is_hkt = hkt_palette is not None
+        bone_palette = list(hkt_palette) if is_hkt else visual_export_bone_palette(mesh_objs)
+        if is_hkt:
+            from .havok_io.havok_visual_bundle import physical_vertex_weights
+            hkt_bone_indices = export_info["wot_hkt_bone_indices"]
+            hkt_kept = hkt_skipped = 0
+            hkt_native_basis = bool(export_info.get("wot_hkt_native_basis", False))
+            hkt_missing_groups = set()
+            hkt_mixed_vertices = 0
 
         dir_name = os.path.dirname(model_filepath)
         final_model_path, final_visual_path, final_primitives_path = [os.path.join(dir_name, FORCED_FILENAME + ext) for ext in [".model", ".visual_processed", ".primitives_processed"]]
@@ -732,13 +731,9 @@ class BigWorldModelExporter:
             for obj in mesh_objs:
                 if obj.data.materials and len(obj.data.materials) > 0:
                     bmat = obj.data.materials[0]
-                    if bmat:
-                        if "bw_custom_fx" in bmat:
-                            primary_fx_path = str(bmat["bw_custom_fx"])
-                            break
-                        elif hasattr(bmat, "BigWorld_Shader_Path") and bmat.BigWorld_Shader_Path:
-                            primary_fx_path = bmat.BigWorld_Shader_Path
-                            break
+                    if bmat and hasattr(bmat, "BigWorld_Shader_Path") and bmat.BigWorld_Shader_Path:
+                        primary_fx_path = bmat.BigWorld_Shader_Path
+                        break
 
         exact_fx = primary_fx_path.replace("\\", "/")
         
@@ -775,8 +770,13 @@ class BigWorldModelExporter:
         final_space = export_info.get("manual_space") if export_info.get("use_manual_space") else auto_space
         final_tawso = export_info.get("manual_tawso") if export_info.get("use_manual_tawso") else auto_tawso
 
+        if is_hkt:
+            # HKT has one native palette shared by all render sets. Never use
+            # the normal exporter's BlendBone naming or GLOBAL node fallback.
+            final_vf, final_space, final_tawso = "set3/xyznuviiiwwtbpc", "LOCAL", True
+
         mesh_exporter.vertex_format = final_vf
-        mesh_exporter.coordinate_mode = "LOCAL" 
+        mesh_exporter.coordinate_mode = ("HKT_NATIVE" if hkt_native_basis else "HKT_VISUAL") if is_hkt else "LOCAL" 
         user_wants_vcolors = export_info.get("export_vcolors", True)
 
         mesh_groups_by_obj = {} 
@@ -785,7 +785,7 @@ class BigWorldModelExporter:
         global_has_colors = False
         bb_min, bb_max = Vector((99999.0, 99999.0, 99999.0)), Vector((-99999.0, -99999.0, -99999.0))
 
-        armature_obj = get_armature(mesh_objs)
+        armature_obj = export_info["wot_hkt_armature"] if is_hkt else get_armature(mesh_objs)
         
         import re
         used_mesh_names = set() 
@@ -822,168 +822,216 @@ class BigWorldModelExporter:
             local_v_offset = local_i_offset = 0 
             
             vg_id_map = {vg.index: bone_palette.index(vg.name) for vg in obj.vertex_groups if vg.name in bone_palette}
-            mesh = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
-            mesh.calc_loop_triangles()
-            if mesh.uv_layers.active:
-                try: mesh.calc_tangents()
-                except: pass 
-            uv_layer = mesh.uv_layers.active.data[:] if mesh.uv_layers.active else None
+            evaluated_obj = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            mesh = evaluated_obj.to_mesh()
+            try:
+                mesh.calc_loop_triangles()
+                if mesh.uv_layers.active:
+                    try: mesh.calc_tangents()
+                    except: pass 
+                uv_layer = mesh.uv_layers.active.data[:] if mesh.uv_layers.active else None
             
-            root_matrix = export_info.get("root_matrix", Matrix())
-            root_inv_matrix = root_matrix.inverted()
+                root_matrix = export_info.get("root_matrix", Matrix())
+                root_inv_matrix = root_matrix.inverted()
             
-            user_rot = Euler((math.radians(ROTATION_OFFSET_X), 0, 0), 'XYZ').to_matrix().to_4x4()
-            final_matrix = user_rot @ obj.matrix_world
-            rotation_matrix = final_matrix.to_3x3()
+                user_rot = Euler((math.radians(ROTATION_OFFSET_X), 0, 0), 'XYZ').to_matrix().to_4x4()
+                final_matrix = user_rot @ obj.matrix_world
+                rotation_matrix = final_matrix.to_3x3()
+                if is_hkt:
+                    # Same Blender asset space used by the Havok compiler. No
+                    # tank-bone inverse, world origin offset or double skinning.
+                    final_matrix = export_info['wot_hkt_root_matrix'].inverted() @ evaluated_obj.matrix_world
+                    rotation_matrix = final_matrix.to_3x3()
+                    hkt_normal_matrix = rotation_matrix.inverted().transposed()
+                    # Coordinate conversion parity determines triangle winding.
+                    hkt_reverse = (rotation_matrix.determinant() < 0) != (not hkt_native_basis)
 
-            color_layer = None
-            if obj.data.color_attributes and obj.data.color_attributes.active:
-                color_layer = obj.data.attributes[obj.data.color_attributes.active.name]
+                color_layer = None
+                if obj.data.color_attributes and obj.data.color_attributes.active:
+                    color_layer = obj.data.attributes[obj.data.color_attributes.active.name]
             
-            color_data_flat = []
-            color_domain = 'POINT'
+                color_data_flat = []
+                color_domain = 'POINT'
             
-            if color_layer and user_wants_vcolors:
-                global_has_colors = True
-                mesh_exporter.export_vertex_colors = True
-                color_domain = color_layer.domain
-                count = len(obj.data.loops) if color_domain == 'CORNER' else len(obj.data.vertices)
-                color_data_flat = [1.0] * (count * 4) 
-                try: color_layer.data.foreach_get("color", color_data_flat)
-                except: pass
+                if color_layer and user_wants_vcolors:
+                    global_has_colors = True
+                    mesh_exporter.export_vertex_colors = True
+                    color_domain = color_layer.domain
+                    count = len(obj.data.loops) if color_domain == 'CORNER' else len(obj.data.vertices)
+                    color_data_flat = [1.0] * (count * 4) 
+                    try: color_layer.data.foreach_get("color", color_data_flat)
+                    except: pass
             
-            tris_by_mat = {}
-            for tri in mesh.loop_triangles: tris_by_mat.setdefault(tri.material_index, []).append(tri)
+                tris_by_mat = {}
+                if is_hkt:
+                    group_map = {vg.index:hkt_bone_indices[vg.name] for vg in obj.vertex_groups if vg.name in hkt_bone_indices}
+                    rigid_slot = hkt_bone_indices.get(obj.parent_bone) if obj.parent_type == 'BONE' and obj.parent == armature_obj else None
+                    mapped_weights = [physical_vertex_weights(v.groups, group_map, rigid_slot) for v in mesh.vertices]
+                    bone_groups = {vg.index:vg.name for vg in obj.vertex_groups if vg.name in armature_obj.data.bones}
+                    for v in mesh.vertices:
+                        missing = [bone_groups[g.group] for g in v.groups if g.weight>0 and g.group in bone_groups and g.group not in group_map]
+                        hkt_missing_groups.update(missing)
+                        if missing and mapped_weights[v.index]:hkt_mixed_vertices += 1
+                    for tri in mesh.loop_triangles:
+                        if all(mapped_weights[i] for i in tri.vertices):
+                            tris_by_mat.setdefault(tri.material_index, []).append(tri); hkt_kept += 1
+                        else:
+                            hkt_skipped += 1
+                    if not tris_by_mat:
+                        del mesh_exporter.meshes[obj_clean_name]
+                        del mesh_groups_by_obj[obj_clean_name]
+                        continue
+                else:
+                    for tri in mesh.loop_triangles: tris_by_mat.setdefault(tri.material_index, []).append(tri)
             
-            for mat_idx in sorted(tris_by_mat.keys()):
-                bmat = mesh.materials[mat_idx] if mat_idx < len(mesh.materials) else None
-                mat_name = _wot_export_material_identifier(bmat, f"mat_{mat_idx}")
+                for mat_idx in sorted(tris_by_mat.keys()):
+                    bmat = mesh.materials[mat_idx] if mat_idx < len(mesh.materials) else None
+                    mat_name = _bigworld_material_identifier(bmat, f"mat_{mat_idx}")
                 
-                group_fx_path = primary_fx_path
-                if not export_info.get("use_manual_shader", False):
-                    if bmat:
-                        if "bw_custom_fx" in bmat:
-                            group_fx_path = str(bmat["bw_custom_fx"])
-                        elif hasattr(bmat, "BigWorld_Shader_Path") and bmat.BigWorld_Shader_Path:
+                    group_fx_path = primary_fx_path
+                    if not export_info.get("use_manual_shader", False):
+                        if bmat and hasattr(bmat, "BigWorld_Shader_Path") and bmat.BigWorld_Shader_Path:
                             group_fx_path = bmat.BigWorld_Shader_Path
                 
-                group_data = {
-                    'mat_name': mat_name,
-                    'bmat': bmat, 
-                    'fx': group_fx_path,
-                    'indices': [], 'startVertex': local_v_offset, 'startIndex': local_i_offset, 
-                    'nVertices': 0, 'nPrimitives': 0
-                }
-                local_v_cache = {} 
+                    group_data = {
+                        'mat_name': mat_name,
+                        'bmat': bmat, 
+                        'fx': group_fx_path,
+                        'indices': [], 'startVertex': local_v_offset, 'startIndex': local_i_offset, 
+                        'nVertices': 0, 'nPrimitives': 0
+                    }
+                    local_v_cache = {} 
                 
-                for tri in tris_by_mat[mat_idx]:
-                    for loop_idx in reversed(tri.loops):
-                        loop_data, vert = mesh.loops[loop_idx], mesh.vertices[mesh.loops[loop_idx].vertex_index]
+                    for tri in tris_by_mat[mat_idx]:
+                        for loop_idx in (reversed(tri.loops) if not is_hkt or hkt_reverse else tri.loops):
+                            loop_data, vert = mesh.loops[loop_idx], mesh.vertices[mesh.loops[loop_idx].vertex_index]
                         
-                        world_co = final_matrix @ vert.co
-                        world_n = rotation_matrix @ loop_data.normal
+                            world_co = final_matrix @ vert.co
+                            world_n = (hkt_normal_matrix if is_hkt else rotation_matrix) @ loop_data.normal
 
-                        if global_has_colors and color_data_flat:
-                            idx = loop_idx if color_domain == 'CORNER' else vert.index
-                            base_i = idx * 4
-                            r, g, b, a = color_data_flat[base_i], color_data_flat[base_i+1], color_data_flat[base_i+2], color_data_flat[base_i+3]
-                            rgba = (r, g, b, a)
-                        else:
-                            rgba = (0, 0, 0, 0)
-                        out_bones = []
-                        if final_space == "GLOBAL":
-                            local_co = root_inv_matrix @ world_co
-                            local_n = root_inv_matrix.to_3x3() @ world_n
-                        else:
-                            bone_name = None
-                            if vert.groups:
-                                g_list = sorted(vert.groups, key=lambda g: g.weight, reverse=True)[:1]
-                                if g_list and g_list[0].group in vg_id_map:
-                                    bone_name = bone_palette[vg_id_map[g_list[0].group]]
-                            
-                            has_valid_bone = bone_name and armature_obj and (bone_name in armature_obj.pose.bones)
-
-                            if has_valid_bone:
-                                valid_groups = []
-                                if vert.groups:
-                                    g_list = sorted(vert.groups, key=lambda g: g.weight, reverse=True)
-                                    valid_groups = [g for g in g_list if g.group in vg_id_map][:3]
-                                
-                                active_groups = [g for g in valid_groups if g.weight > 0.0]
-                                
-                                if len(active_groups) > 1:
-                                    total_weight = sum(g.weight for g in active_groups)
-                                    blended_mat = Matrix(((0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)))
-                                    for g in active_groups:
-                                        mat = get_pose_bone_matrix(armature_obj, bone_palette[vg_id_map[g.group]]) or Matrix()
-                                        blended_mat += mat * (g.weight / total_weight)
-                                    try: inv_m = blended_mat.inverted()
-                                    except:
-                                        fallback_mat = get_pose_bone_matrix(armature_obj, bone_palette[vg_id_map[active_groups[0].group]])
-                                        inv_m = fallback_mat.inverted() if fallback_mat else Matrix()
-                                    local_co = inv_m @ world_co
-                                    local_n = inv_m.to_3x3() @ world_n
-                                    if local_n.length > 0.0001: local_n.normalize()
-                                        
-                                else:
-                                    primary_bone_name = bone_name
-                                    if active_groups: primary_bone_name = bone_palette[vg_id_map[active_groups[0].group]]
-                                    elif valid_groups: primary_bone_name = bone_palette[vg_id_map[valid_groups[0].group]]
-                                    primary_bone_mat = get_pose_bone_matrix(armature_obj, primary_bone_name)
-                                    
-                                    if primary_bone_mat:
-                                        inv_m = primary_bone_mat.inverted()
-                                        local_co = inv_m @ world_co
-                                        local_n = inv_m.to_3x3() @ world_n
-                                    else:
-                                        local_co = root_inv_matrix @ world_co
-                                        local_n = root_inv_matrix.to_3x3() @ world_n
-                                        
-                                for g in valid_groups:
-                                    out_bones.append((vg_id_map[g.group], g.weight))
+                            if global_has_colors and color_data_flat:
+                                idx = loop_idx if color_domain == 'CORNER' else vert.index
+                                base_i = idx * 4
+                                r, g, b, a = color_data_flat[base_i], color_data_flat[base_i+1], color_data_flat[base_i+2], color_data_flat[base_i+3]
+                                rgba = (r, g, b, a)
                             else:
+                                rgba = (0, 0, 0, 0)
+                            out_bones = []
+                            if is_hkt:
+                                out_bones = mapped_weights[vert.index]
+                                # Native HKT is skinned by the physical palette.
+                                # Collision vertices and HKT vertices share the
+                                # same asset-space coordinates at reference time.
+                                local_co = world_co
+                                local_n = world_n.normalized()
+                            elif final_space == "GLOBAL":
                                 local_co = root_inv_matrix @ world_co
                                 local_n = root_inv_matrix.to_3x3() @ world_n
-
-
-                        # Bounding Box ve Cache
-                        pos_bw = (local_co.x, local_co.z, local_co.y) 
-                        for i in range(3):
-                            bb_min[i], bb_max[i] = min(bb_min[i], pos_bw[i] - 0.01), max(bb_max[i], pos_bw[i] + 0.01)
-
-                        uv = uv_layer[loop_idx].uv if uv_layer else (0.0, 0.0)
-                        
-                        world_tang = world_binorm = None
-                        if uv_layer:
-                            world_tang = rotation_matrix @ loop_data.tangent
-                            world_binorm = world_n.cross(world_tang).normalized()
-
-                        bone_cache = tuple((b[0], round(b[1], 4)) for b in out_bones)
-                        v_data_for_cache = (
-                            round(local_co.x, 4), round(local_co.y, 4), round(local_co.z, 4),
-                            round(local_n.x, 4), round(local_n.y, 4), round(local_n.z, 4),
-                            round(uv[0], 4), round(uv[1], 4),
-                            bone_cache, rgba
-                        )
-
-                        if v_data_for_cache not in local_v_cache:
-                            v_idx = mesh_exporter.add_vertex(
-                                pos=local_co, norm=local_n, uv=uv, 
-                                bones=out_bones, rgba=rgba, 
-                                tang=world_tang, binorm=world_binorm
-                            )
-                            local_v_cache[v_data_for_cache] = v_idx
+                            else:
+                                bone_name = None
+                                if vert.groups:
+                                    g_list = sorted(vert.groups, key=lambda g: g.weight, reverse=True)[:1]
+                                    if g_list and g_list[0].group in vg_id_map:
+                                        bone_name = bone_palette[vg_id_map[g_list[0].group]]
                             
-                        group_data['indices'].append(local_v_cache[v_data_for_cache])
+                                has_valid_bone = bone_name and armature_obj and (bone_name in armature_obj.pose.bones)
 
-                group_data['nVertices'] = len(local_v_cache)
-                group_data['nPrimitives'] = len(group_data['indices']) // 3
+                                if has_valid_bone:
+                                    valid_groups = []
+                                    if vert.groups:
+                                        g_list = sorted(vert.groups, key=lambda g: g.weight, reverse=True)
+                                        valid_groups = [g for g in g_list if g.group in vg_id_map][:3]
+                                
+                                    active_groups = [g for g in valid_groups if g.weight > 0.0]
+                                
+                                    if len(active_groups) > 1:
+                                        total_weight = sum(g.weight for g in active_groups)
+                                        blended_mat = Matrix(((0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)))
+                                        for g in active_groups:
+                                            mat = get_pose_bone_matrix(armature_obj, bone_palette[vg_id_map[g.group]]) or Matrix()
+                                            blended_mat += mat * (g.weight / total_weight)
+                                        try: inv_m = blended_mat.inverted()
+                                        except:
+                                            fallback_mat = get_pose_bone_matrix(armature_obj, bone_palette[vg_id_map[active_groups[0].group]])
+                                            inv_m = fallback_mat.inverted() if fallback_mat else Matrix()
+                                        local_co = inv_m @ world_co
+                                        local_n = inv_m.to_3x3() @ world_n
+                                        if local_n.length > 0.0001: local_n.normalize()
+                                        
+                                    else:
+                                        primary_bone_name = bone_name
+                                        if active_groups: primary_bone_name = bone_palette[vg_id_map[active_groups[0].group]]
+                                        elif valid_groups: primary_bone_name = bone_palette[vg_id_map[valid_groups[0].group]]
+                                        primary_bone_mat = get_pose_bone_matrix(armature_obj, primary_bone_name)
+                                    
+                                        if primary_bone_mat:
+                                            inv_m = primary_bone_mat.inverted()
+                                            local_co = inv_m @ world_co
+                                            local_n = inv_m.to_3x3() @ world_n
+                                        else:
+                                            local_co = root_inv_matrix @ world_co
+                                            local_n = root_inv_matrix.to_3x3() @ world_n
+                                        
+                                    for g in valid_groups:
+                                        out_bones.append((vg_id_map[g.group], g.weight))
+                                else:
+                                    local_co = root_inv_matrix @ world_co
+                                    local_n = root_inv_matrix.to_3x3() @ world_n
+
+
+                            # Bounding Box ve Cache
+                            pos_bw = (local_co.x, local_co.z, -local_co.y if is_hkt and hkt_native_basis else local_co.y) 
+                            for i in range(3):
+                                bb_min[i], bb_max[i] = min(bb_min[i], pos_bw[i] - 0.01), max(bb_max[i], pos_bw[i] + 0.01)
+
+                            uv = uv_layer[loop_idx].uv if uv_layer else (0.0, 0.0)
+                        
+                            world_tang = world_binorm = None
+                            if uv_layer:
+                                world_tang = rotation_matrix @ loop_data.tangent
+                                world_binorm = world_n.cross(world_tang).normalized()
+
+                            bone_cache = tuple((b[0], round(b[1], 4)) for b in out_bones)
+                            v_data_for_cache = (
+                                round(local_co.x, 4), round(local_co.y, 4), round(local_co.z, 4),
+                                round(local_n.x, 4), round(local_n.y, 4), round(local_n.z, 4),
+                                round(uv[0], 4), round(uv[1], 4),
+                                bone_cache, rgba
+                            )
+
+                            if v_data_for_cache not in local_v_cache:
+                                v_idx = mesh_exporter.add_vertex(
+                                    pos=local_co, norm=local_n, uv=uv, 
+                                    bones=out_bones, rgba=rgba, 
+                                    tang=world_tang, binorm=world_binorm
+                                )
+                                local_v_cache[v_data_for_cache] = v_idx
+                            
+                            group_data['indices'].append(local_v_cache[v_data_for_cache])
+
+                    group_data['nVertices'] = len(local_v_cache)
+                    group_data['nPrimitives'] = len(group_data['indices']) // 3
                 
-                mesh_exporter.meshes[obj_clean_name]['groups'].append(group_data)
-                mesh_groups_by_obj[obj_clean_name].append(group_data)
+                    mesh_exporter.meshes[obj_clean_name]['groups'].append(group_data)
+                    mesh_groups_by_obj[obj_clean_name].append(group_data)
                 
-                local_v_offset += group_data['nVertices']
-                local_i_offset += len(group_data['indices'])
+                    local_v_offset += group_data['nVertices']
+                    local_i_offset += len(group_data['indices'])
+
+            finally:
+                if is_hkt:
+                    evaluated_obj.to_mesh_clear()
+
+        if is_hkt:
+            print(f"[Havok HKT] Exported {hkt_kept} triangles; omitted {hkt_skipped} triangles outside physical bone bindings")
+            warnings = export_info.get('wot_hkt_warnings')
+            if warnings is not None:
+                if hkt_missing_groups:warnings.append('Weighted visual bones with no physics owner: '+', '.join(sorted(hkt_missing_groups)))
+                if hkt_skipped:warnings.append(f'{hkt_skipped} triangles omitted (missing physics binding)')
+                if hkt_mixed_vertices:warnings.append(f'{hkt_mixed_vertices} vertices had unbound weights; remaining physical weights normalized')
+                for warning in warnings:print('[Havok HKT WARNING] '+warning)
+            if not hkt_kept:
+                raise ValueError('No visual faces bound to the Havok bones. WoT Havok (.havok) export is still available.')
 
         # --- EXPORTING MODELS (.primitives, .visual, .model) ---
         if export_info.get("export_models", True):
@@ -1015,6 +1063,9 @@ class BigWorldModelExporter:
                     if len(mesh_bones_by_obj.get(obj_clean_name, [])) > 0:
                         rs_space = "LOCAL"
                     
+                if is_hkt:
+                    rs_tawso, rs_space = True, "LOCAL"
+
                 allowed_shaders = VERTEX_SHADER_MAP.get(final_vf, [])
                 
                 for pg in pg_list:
@@ -1023,7 +1074,7 @@ class BigWorldModelExporter:
                     if allowed_shaders and fx_name not in allowed_shaders:
                         print(f"[Wotcuk Auto-Fix] Uyumsuz shader tespit edildi: {fx_name}")
                         print(f" -> {final_vf} formatı için {allowed_shaders[0]} olarak değiştirildi.")
-                        pg['fx'] = allowed_shaders[0]
+                        pg['fx'] = ("shaders/std_effects/PBS_ext_skinned.fx" if is_hkt else allowed_shaders[0])
 
                 tawso_str = 'true' if rs_tawso else 'false'
 
@@ -1057,12 +1108,29 @@ class BigWorldModelExporter:
                     props_to_write = {}
                     
                     if bmat:
-                        # Sadece Custom Properties içindeki bw_float_*, bw_bool_*, bw_tex_*, bw_int_*, bw_vector4_* export edilir.
-                        # Shading tarafında sonradan eklenen PBS_Tank__/Math/Mix/Separate/helper texture node'ları buraya asla girmez.
-                        props_to_write = collect_visual_properties_from_custom_props(bmat)
+                        # Structural source of truth is the typed parameter nodes inside
+                        # BW TEXTURE/BOOL/VECTOR4/FLOAT/INT frames. Helper shader nodes
+                        # are outside those frames and therefore never serialize.
+                        props_to_write = collect_wot_visual_properties(bmat)
 
-                    if props_to_write:
+                    typed_wot_material = bool(bmat and getattr(bmat, "wot_material_initialized", False))
+                    if props_to_write or typed_wot_material:
+                        texture_resource_dir = str(export_info.get("wot_texture_resource_dir", "") or "").strip().replace('\\', '/').strip('/')
+                        model_resource_dir = export_info.get("wot_bundle_resource_dir", _model_output_resource_dir(model_filepath))
                         for p_name, (p_type, p_val) in props_to_write.items():
+                            if p_type == "Texture":
+                                tex_node = _find_visual_node(bmat, p_name)
+                                exported_name = None
+                                if tex_node is not None and getattr(tex_node, "type", "") == 'TEX_IMAGE' and getattr(tex_node, "image", None):
+                                    exported_name = _image_name_to_dds_name(tex_node.image)
+                                if texture_resource_dir and exported_name:
+                                    # Explicit export override has highest priority.
+                                    p_val = f"{texture_resource_dir}/{exported_name}"
+                                elif model_resource_dir and p_val and '/' not in str(p_val).replace('\\', '/'):
+                                    # No Imported Path: the DDS is exported beside the model,
+                                    # therefore the .visual must point at that model-side WoT
+                                    # resource directory instead of writing a bare filename.
+                                    p_val = f"{model_resource_dir}/{os.path.basename(str(p_val))}"
                             prop = doc.createElement('property'); prop.appendChild(doc.createTextNode(p_name)); me.appendChild(prop)
                             prop.appendChild(doc.createElement(p_type)).appendChild(doc.createTextNode(p_val))
                     else:
@@ -1076,7 +1144,7 @@ class BigWorldModelExporter:
                              
                         for p, s in [('diffuseMap','AM'),('normalMap','ANM'),('metallicGlossMap','GMM'),('excludeMaskAndAOMap','AO'),('colorIdMap','ID')]:
                             prop = doc.createElement('property'); prop.appendChild(doc.createTextNode(p)); me.appendChild(prop)
-                            prop.appendChild(doc.createElement('Texture')).appendChild(doc.createTextNode(f"{TANK_BASE_PATH}/{TEXTURE_BASENAME}_{s}.dds"))
+                            prop.appendChild(doc.createElement('Texture')).appendChild(doc.createTextNode(f"{TANK_BASE_PATH + '/' if TANK_BASE_PATH else ''}{TEXTURE_BASENAME}_{s}.dds"))
                         prop = doc.createElement('property'); prop.appendChild(doc.createTextNode('metallicDetailMap')); me.appendChild(prop)
                         prop.appendChild(doc.createElement('Texture')).appendChild(doc.createTextNode("vehicles/russian/Tank_detail/Details_map.dds"))
                         for p_n, p_v in [('g_detailUVTiling',"4.000000 4.000000 0.000000 0.000000"),('g_detailParams',"0.000000 0.000000 0.000000 0.000000")]:
@@ -1113,7 +1181,7 @@ class BigWorldModelExporter:
                     nodefull_path = f"{base_path}lod0/{FORCED_FILENAME}"
             else:
                 base_path = GAME_REL_DIR
-                if not base_path.endswith('/'): base_path += '/'
+                if base_path and not base_path.endswith('/'): base_path += '/'
                 nodefull_path = f"{base_path}{FORCED_FILENAME}"
                 
             mroot.appendChild(mdm.createElement('nodefullVisual')).appendChild(mdm.createTextNode(nodefull_path))
@@ -1128,73 +1196,103 @@ class BigWorldModelExporter:
         # --- EXPORT: TEXTURES ---
         if export_info.get("export_textures", True):
             export_dir = os.path.dirname(model_filepath)
+            forced_texture_dir = str(export_info.get("wot_texture_output_dir", "") or "").strip()
+            if forced_texture_dir:
+                forced_texture_dir = os.path.abspath(bpy.path.abspath(forced_texture_dir))
+                os.makedirs(forced_texture_dir, exist_ok=True)
             processed_images = set() 
             
             for pg_list in mesh_groups_by_obj.values():
                 for pg in pg_list:
                     bmat = pg.get('bmat')
-                    if not bmat or not bmat.use_nodes: continue
-                    
-                    for node in bmat.node_tree.nodes:
-                        if node.type == 'TEX_IMAGE' and node.image:
-                            try:
-                                img = node.image
-                                _ = img.name 
-                                if img.size[0] == 0 or img.size[1] == 0:
-                                    continue
-                            except ReferenceError:
+                    if not bmat or not bmat.use_nodes:
+                        continue
+
+                    props = collect_wot_visual_properties(bmat)
+                    for prop_exact_name, (prop_type, target_rel_path) in props.items():
+                        if prop_type != 'Texture':
+                            continue
+                        tex_info = wot_texture_export_info(bmat, prop_exact_name)
+                        img = tex_info.get('image')
+                        if img is None:
+                            continue
+                        try:
+                            _ = img.name
+                            if img.size[0] == 0 or img.size[1] == 0:
                                 continue
-                                
-                            if img.name in processed_images:
-                                continue
-                                
-                            processed_images.add(img.name)
-                            
-                            original_dds_name = img.name.replace(".tga", ".dds").replace(".png", ".dds")
-                            target_rel_path = ""
-                            prop_exact_name = ""  
-                            
-                            for key, val in bmat.items():
-                                if key.startswith("bw_tex_") and original_dds_name.lower() in str(val).lower():
-                                    target_rel_path = str(val).replace('\\', '/')
-                                    prop_exact_name = key[7:] 
-                                    break
-                                    
-                            if target_rel_path:
-                                norm_export = export_dir.replace('\\', '/')
-                                
-                                if '/res_mods/' in norm_export:
-                                    parts = norm_export.split('/res_mods/')
-                                    rest = parts[1].split('/')
-                                    
-                                    if len(rest) > 0 and rest[0]:
-                                        version_folder = rest[0]
-                                        base_root = f"{parts[0]}/res_mods/{version_folder}"
-                                        final_tex_path = os.path.join(base_root, target_rel_path).replace('\\', '/')
-                                    else:
-                                        final_tex_path = os.path.join(export_dir, os.path.basename(target_rel_path)).replace('\\', '/')
+                        except ReferenceError:
+                            continue
+
+                        forced_name = tex_info.get('filename') or _image_name_to_dds_name(img)
+                        if not forced_name:
+                            continue
+
+                        imported_path = str(tex_info.get('imported_path') or '').replace('\\', '/')
+                        if forced_texture_dir:
+                            final_tex_path = os.path.join(forced_texture_dir, os.path.basename(forced_name)).replace('\\', '/')
+                        elif imported_path and os.path.isabs(imported_path):
+                            final_tex_path = os.path.join(imported_path, os.path.basename(forced_name)).replace('\\', '/')
+                        elif imported_path and target_rel_path:
+                            # A relative Imported Path is a WoT resource directory.
+                            # With no Imported Path at all, the required fallback is
+                            # explicitly model-side (handled by the final else).
+                            norm_export = export_dir.replace('\\', '/')
+                            if '/res_mods/' in norm_export:
+                                parts = norm_export.split('/res_mods/', 1)
+                                rest = parts[1].split('/')
+                                if rest and rest[0]:
+                                    version_folder = rest[0]
+                                    base_root = f"{parts[0]}/res_mods/{version_folder}"
+                                    final_tex_path = os.path.join(base_root, target_rel_path).replace('\\', '/')
                                 else:
-                                    final_tex_path = os.path.join(export_dir, os.path.basename(target_rel_path)).replace('\\', '/')
+                                    final_tex_path = os.path.join(export_dir, os.path.basename(forced_name)).replace('\\', '/')
                             else:
-                                final_tex_path = os.path.join(export_dir, img.name).replace('\\', '/')
-                            
-                            is_png = img.name.lower().endswith(".png")
-                            temp_ext = ".png" if is_png else ".tga"
-                            blender_format = 'PNG' if is_png else 'TARGA'
+                                # Outside a game res_mods tree there is no reliable root for
+                                # a WoT-relative Imported Path, so keep texture beside model.
+                                final_tex_path = os.path.join(export_dir, os.path.basename(forced_name)).replace('\\', '/')
+                        else:
+                            final_tex_path = os.path.join(export_dir, os.path.basename(forced_name)).replace('\\', '/')
 
-                            final_tex_path_temp = final_tex_path.replace(".dds", temp_ext).replace(".DDS", temp_ext)
-                            os.makedirs(os.path.dirname(final_tex_path_temp), exist_ok=True)
-                            
-                            try:
-                                # Never use save_render() for WoT textures here: it uses
-                                # Scene Color Management and can gamma-shift the pixel data.
-                                _save_image_for_dds(img, final_tex_path_temp, blender_format)
+                        unique_key = (int(img.as_pointer()), os.path.normcase(os.path.abspath(final_tex_path)))
+                        if unique_key in processed_images:
+                            continue
+                        processed_images.add(unique_key)
 
-                                forced_format = bmat.get(f"bw_dds_format_{prop_exact_name}", "")
+                        # The Blender image name controls the DDS filename; source image
+                        # extension only controls the temporary staging format.
+                        source_name = str(getattr(img, 'name', '') or '').lower()
+                        is_png = source_name.endswith('.png')
+                        temp_ext = '.png' if is_png else '.tga'
+                        blender_format = 'PNG' if is_png else 'TARGA'
+
+                        final_tex_dir = os.path.dirname(final_tex_path)
+                        os.makedirs(final_tex_dir, exist_ok=True)
+
+                        scene = bpy.context.scene
+                        old_format = scene.render.image_settings.file_format
+                        old_color_mode = scene.render.image_settings.color_mode
+                        old_view_transform = scene.view_settings.view_transform
+
+                        try:
+                            scene.render.image_settings.file_format = blender_format
+                            scene.render.image_settings.color_mode = 'RGBA'
+                            scene.view_settings.view_transform = 'Raw'
+
+                            with tempfile.TemporaryDirectory(prefix='wot_tex_') as temp_dir:
+                                temp_name = os.path.splitext(os.path.basename(forced_name))[0] + temp_ext
+                                final_tex_path_temp = os.path.join(temp_dir, temp_name)
+                                img.save_render(filepath=final_tex_path_temp, scene=scene)
+
+                                forced_format = str(tex_info.get('dds_format') or '')
                                 if not forced_format:
-                                    if "_anm" in final_tex_path_temp.lower(): forced_format = "BC7_UNORM"
-                                    else: forced_format = "BC1_UNORM"
-
-                                convert_to_dds(final_tex_path_temp, forced_format)
-                            except Exception as outer_e:
-                                print(f"[Error] Failed to process texture {img.name}: {outer_e}")
+                                    if '_anm' in forced_name.lower():
+                                        forced_format = 'BC7_UNORM'
+                                    else:
+                                        forced_format = 'BC1_UNORM'
+                                convert_to_dds(final_tex_path_temp, forced_format, output_dir=final_tex_dir)
+                        except Exception as outer_e:
+                            print(f"[Error] Failed to process texture {img.name}: {outer_e}")
+                        finally:
+                            scene.render.image_settings.file_format = old_format
+                            scene.render.image_settings.color_mode = old_color_mode
+                            scene.view_settings.view_transform = old_view_transform

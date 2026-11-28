@@ -17,8 +17,8 @@ from .common.XmlUnpacker import XmlUnpacker
 from .common import utils_AsVector
 from .common.consts import visual_property_descr_dict, VERBOSE_VALIDATE
 from .loaddatamesh import LoadDataMesh
-
 from .common.blender_compat import input_socket, output_socket
+
 logger = logging.getLogger(__name__)
 
 def write_to_blender_text(content, clear=False):
@@ -209,6 +209,12 @@ def load_bw_primitive_from_file(col: bpy.types.Collection, model_filepath: Path,
             return
 
         root_empty_ob = None
+        # Material identifiers are local to a BigWorld model/visual, not global
+        # Blender datablock identifiers. Reusing bpy.data.materials by name makes
+        # a later tank mutate an earlier tank that happens to use the same WoT
+        # identifier. Keep one cache for this model import only; another imported
+        # model will receive Blender's normal .001/.002 datablock suffixes.
+        isolated_material_cache = {}
         for rs_idx, renderSet in enumerate(visual.findall("renderSet")):
             vres_name = renderSet.findtext("geometry/vertices").strip()
             pres_name = renderSet.findtext("geometry/primitive").strip()
@@ -301,7 +307,16 @@ def load_bw_primitive_from_file(col: bpy.types.Collection, model_filepath: Path,
             for i, pg in enumerate(dataMesh.PrimitiveGroups):
                 pgVisual = primitiveGroupInfo.get(i)
                 mat_name = pgVisual["identifier"] if pgVisual else f"mat_{i}"
-                material = bpy.data.materials.get(mat_name) or bpy.data.materials.new(mat_name)
+                material = isolated_material_cache.get(mat_name)
+                if material is None:
+                    material = bpy.data.materials.new(mat_name)
+                    isolated_material_cache[mat_name] = material
+                # Blender's datablock name may become name.001/name.002. Preserve
+                # the exact BigWorld identifier separately for round-trip export.
+                try:
+                    material.wot_material_identifier = mat_name
+                except Exception:
+                    pass
                 bmesh.materials.append(material)
 
                 # --- NEW: Automatic Vertex Color Visualization ---

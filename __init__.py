@@ -2,9 +2,9 @@
 """SkepticalFox 2015-2024 & Wotcuk (03.07.2026)"""
 
 bl_info = {
-    "name": "BigWorld Model With Bones .primitives,.model (.eff .vfx wip not working)",
+    "name": "BigWorld Model + Prefab + VFX/EFF Editor",
     "author": "SkepticalFox & Wotcuk",
-    "version": (2,0,0),
+    "version": (3,0,0),
     "blender": (4, 3, 0),
     "location": "File > Import-Export",
     "description": "BigWorld Model and Effect Import/Export plugin",
@@ -39,18 +39,104 @@ try:
     from .export_bw_primitives_processed import BigWorldModelExporterProcessed
     from .export_bw_primitives_skinned import BigWorldModelExporterSkinned
     from .export_bw_primitives_skinned_processed import BigWorldModelExporterSkinnedProcessed
-    from .export_bw_vfx import export_vfx_pipeline
     from .import_bw_primitives import load_bw_primitive_from_file 
     from .import_bw_primitives_textured import load_bw_primitive_textured 
-    from .import_bw_sequence import load_bw_sequence
-    from .import_bw_effects import import_bw_effect_pipeline 
-    from .import_bw_vfx import load_vfx_pipeline
-    from .import_bw_animation import load_bw_animation
     from .loadctree import ctree_load
     from .file_finder import WoTFileFinder
+    from .material_catalog import property_names as wot_catalog_property_names
+    from .material_catalog import normalize_shader as wot_catalog_normalize_shader
+    from .wot_material_state import (
+        WOTMaterialVisualProperty,
+        PROP_TYPES as WOT_MATERIAL_PROP_TYPES,
+        add_property_nodes as wot_add_property_nodes,
+        remove_property_nodes as wot_remove_property_nodes,
+        find_property_nodes as wot_find_property_nodes,
+        find_item as wot_find_material_item,
+        image_name_to_dds as wot_image_name_to_dds,
+        migrate_legacy_material as wot_migrate_legacy_material,
+        resource_dir_from_selected_directory as wot_resource_dir_from_selected_directory,
+        sync_material_schema as wot_sync_material_schema,
+        texture_node as wot_texture_node,
+    )
 
 except ImportError as e:
     print(f"[BigWorld Import] Module Import Error: {e}")
+    
+try:
+    from . import prefab as wot_prefab
+except Exception as e:
+    wot_prefab = None
+    print(f"[WoT Prefab] Module Import Error: {e}")
+
+
+try:
+    from . import sound_io as wot_sound_io
+except Exception as e:
+    wot_sound_io = None
+    print(f"[WoT Sound IO] Module Import Error: {e}")
+
+try:
+    from . import vfx_io as wot_vfx_io
+except Exception as e:
+    wot_vfx_io = None
+    print(f"[WoT VFX/EFF] Module Import Error: {e}")
+
+try:
+    from . import seq_io as wot_seq_io
+except Exception as e:
+    wot_seq_io = None
+    print(f"[WoT Sequence IO] Module Import Error: {e}")
+
+try:
+    from . import animation_io as wot_animation_io
+except Exception as e:
+    wot_animation_io = None
+    print(f"[WoT Animation IO] Module Import Error: {e}")
+
+try:
+    from . import wot_vfs
+except Exception as e:
+    wot_vfs = None
+    print(f'[WoT VFS] Import error: {e}')
+
+try:
+    from . import havok_io as wot_havok
+except Exception as e:
+    wot_havok = None
+    print('[WoT Havok] Integration import error:', e)
+
+try:
+    from . import segmented_chassis as wot_segmented_chassis
+except Exception as e:
+    wot_segmented_chassis = None
+    print(f"[WoT Segmented Chassis] Module Import Error: {e}")
+
+try:
+    from .wot_display_localization import (
+        clear_cache as clear_wot_display_localization_cache,
+        resolve_skin_label as resolve_wot_skin_label,
+        resolve_skin_labels as resolve_wot_skin_labels,
+        resolve_vehicle_label as resolve_wot_vehicle_label,
+        vehicle_localization_key as wot_vehicle_localization_key,
+    )
+except Exception as e:
+    print(f"[WoT UI Localization] Module Import Error: {e}")
+
+    def clear_wot_display_localization_cache():
+        pass
+
+    def wot_vehicle_localization_key(nation, internal_name):
+        domain = 'gb_vehicles' if str(nation).lower() == 'uk' else f'{nation}_vehicles'
+        return f'#{domain}:{internal_name}'
+
+    def resolve_wot_vehicle_label(game_path, nation, internal_name, localization_key=''):
+        return str(internal_name or '')
+
+    def resolve_wot_skin_label(game_path, skin_id, nation='', tank_id=''):
+        return str(skin_id or '')
+
+    def resolve_wot_skin_labels(game_path, nation, skin_ids, tank_id=''):
+        return {str(s or ''): str(s or '') for s in skin_ids}
 
 logging.basicConfig()
 logger = logging.getLogger(__name__)
@@ -58,20 +144,7 @@ logger = logging.getLogger(__name__)
 # --- GLOBAL FINDER ---
 _global_finder = WoTFileFinder()
 
-# --- AUTO NODE LOAD ---
-@persistent
-def auto_load_vfx_lib_handler(dummy):
-    addon_dir = os.path.dirname(__file__)
-    lib_path = os.path.join(addon_dir, "vfx_lib.blend")
-    if os.path.exists(lib_path):
-        try:
-            with bpy.data.libraries.load(lib_path, link=False) as (data_from, data_to):
-                groups_to_load = [ng for ng in data_from.node_groups if ng not in bpy.data.node_groups]
-                if groups_to_load:
-                    data_to.node_groups = groups_to_load
-        except Exception as e:
-            print(f"[VFX LOG] Auto-load error: {e}")
-
+# WOT_VFX_EFF_REORG_V1: VFX/EFF file flow lives in ./vfx_io
 
 # --- MENU FUNCTIONS ---
 def menu_func_import_ctree(self, context):
@@ -79,38 +152,60 @@ def menu_func_import_ctree(self, context):
 
 def menu_func_import(self, context):
     self.layout.operator(Import_From_ModelFile.bl_idname, text="BigWorld (.model)")
+    if wot_havok is not None:
+        self.layout.operator('import_scene.bigworld_havok', text='WoT Havok (.havok)')
 
-def menu_func_import_eff(self, context):
-    self.layout.operator(Import_From_EffFile.bl_idname, text="BigWorld Effect (.eff / .effbin)")
 
-def menu_func_import_vfx(self, context):
-    self.layout.operator(Import_From_VfxFile.bl_idname, text="BigWorld VFX (.vfx / .vfxbin)")
-
-def menu_func_import_anim(self, context):
-    self.layout.operator(Import_From_AnimFile.bl_idname, text="BigWorld Animation (.anim_processed / .animation)")
 
 def menu_func_export(self, context):
+    """Always expose both model exporters; context only controls availability."""
     obj = context.active_object
-    if not obj:
-        return
+    quick_ok = bool(
+        (obj is not None and obj.type == 'EMPTY'
+         and "bw_export_base_path" in obj
+         and not (obj.get("wot_havok_tank_root") and obj.get("wot_havok_simple_import")))
+        or (wot_havok is not None and wot_havok.is_editable_havok_armature(wot_havok.export_owner(obj)))
+    )
 
-    # Tank root empty seciliyken eski LOD / parent LOD ayar penceresini ac.
-    # Bu obje Import_WoT_Dummy_Load tarafinda bw_export_base_path aliyor.
-    if obj.type == 'EMPTY' and "bw_export_base_path" in obj:
-        op = self.layout.operator(Export_WoT_Tank_Quick.bl_idname, text="BigWorld Tank Export / LOD (.model)")
-        op.show_dialog = True
-        return
+    linked = None
+    if wot_havok is not None:
+        from .havok_io.havok_visual_bundle import linked_armature
+        linked = linked_armature(obj)
+    # Preserve the old mutually-exclusive behavior for unlinked assets:
+    # tank-root EMPTY -> quick LOD exporter
+    # normal EMPTY/ARMATURE -> manual exporter
+    manual_ok = bool(
+        obj is not None
+        and obj.type in {'EMPTY', 'ARMATURE'}
+        and not obj.get('hk_easy_box')
+        and not quick_ok
+        and not (wot_havok is not None and wot_havok.is_havok_armature(obj))
+    )
 
-    # Armature veya normal empty ile manuel tek model export penceresi acilsin.
-    if obj.type in {'EMPTY', 'ARMATURE'}:
-        self.layout.operator(Export_ModelFile.bl_idname, text="BigWorld Manual Export (.model)")
+    manual_ok = manual_ok or linked is not None
 
-def menu_func_export_vfx(self, context):
-    self.layout.operator(Export_VfxFile.bl_idname, text="BigWorld VFX (.vfxxml / .vfxbin)")
+    row = self.layout.row()
+    row.enabled = quick_ok
+    op = row.operator(
+        Export_WoT_Tank_Quick.bl_idname,
+        text=("WoT Havok Quick Export (res_mods)" if obj is not None and (obj.get("wot_havok_tank_root") or (wot_havok is not None and wot_havok.export_owner(obj) is not None)) else "BigWorld Tank Export / LOD (.model)"),
+    )
+    op.show_dialog = True
 
-def menu_func_import_seq(self, context):
-    icon_id = custom_icons["wot_icon"].icon_id if custom_icons and "wot_icon" in custom_icons else 0
-    self.layout.operator(Import_WoT_Sequence.bl_idname, text="BigWorld Sequence (.seq)", icon_value=icon_id)
+    row = self.layout.row()
+    row.enabled = manual_ok
+    row.operator(
+        Export_ModelFile.bl_idname,
+        text="BigWorld Manual Export (.model)",
+    )
+    if wot_havok is not None:
+        row = self.layout.row()
+        row.enabled = wot_havok.can_export_scene(context)
+        row.operator('export_scene.bigworld_havok', text='WoT Havok (.havok)')
+        row = self.layout.row()
+        row.enabled = linked is not None
+        row.operator(Export_DynamicVisual.bl_idname, text='BigWorld Dynamic Visual (.havok)')
+
 # --- TANK DATABASE & ICONS ---
 custom_icons = None
 tank_db = {}
@@ -168,16 +263,16 @@ def scan_wot_packages(game_path):
                             if not_in_shop is not None and not_in_shop.text and "true" in not_in_shop.text.lower():
                                 is_locked = True
 
-                            user_string = vehicle_node.findtext("userString")
-                            display_name = tank_id
-                            if user_string: 
-                                display_name = user_string.split(':')[-1] if ':' in user_string else user_string
+                            # Keep WoT's native localization key.  Translation is
+                            # intentionally deferred until the UI row is drawn.
+                            user_string = (vehicle_node.findtext("userString") or "").strip()
+                            localization_key = user_string or wot_vehicle_localization_key(nation, tank_id)
 
                             if lvl_str not in tank_db: tank_db[lvl_str] = {}
                             if nation not in tank_db[lvl_str]: tank_db[lvl_str][nation] = {}
                             if v_type not in tank_db[lvl_str][nation]: tank_db[lvl_str][nation][v_type] = []
 
-                            tank_db[lvl_str][nation][v_type].append((tank_id, display_name, is_locked))
+                            tank_db[lvl_str][nation][v_type].append((tank_id, localization_key, is_locked))
                             found_tiers.add(lvl_str)
                             
     except Exception as e:
@@ -194,34 +289,66 @@ tank_xml_cache = {
     "chassis": [],
     "turrets": [],
     "skins": ["default"],
-    "lods": ["lod0"]
+    "lods": ["lod0"],
+    "xml_resource": "",
+    "xml_source_path": "",
 }
+
+def _wot_ui_game_path(context=None):
+    try:
+        ctx = context or bpy.context
+        return ctx.preferences.addons[__package__].preferences.wot_game_path
+    except Exception:
+        return ""
 
 def get_chassis_items(self, context):
     items = []
+    game_path = _wot_ui_game_path(context)
+    nation = getattr(context.scene, "wot_selected_nation", "")
     for i, ch in enumerate(tank_xml_cache.get("chassis", [])):
-        items.append((str(i), f"Part {i} ({ch.get('name', 'Unknown')})", ""))
+        internal = ch.get('name', 'Unknown')
+        visible = resolve_wot_vehicle_label(game_path, nation, internal, ch.get('loc_key', ''))
+        items.append((str(i), f"Part {i} ({visible})", ""))
     return items if items else [("0", "None", "")]
 
 def get_turret_items(self, context):
     items = []
+    game_path = _wot_ui_game_path(context)
+    nation = getattr(context.scene, "wot_selected_nation", "")
     for i, tur in enumerate(tank_xml_cache.get("turrets", [])):
-        items.append((str(i), f"Part {i} ({tur.get('name', 'Unknown')})", ""))
+        internal = tur.get('name', 'Unknown')
+        visible = resolve_wot_vehicle_label(game_path, nation, internal, tur.get('loc_key', ''))
+        items.append((str(i), f"Part {i} ({visible})", ""))
     return items if items else [("0", "None", "")]
 
 def get_gun_items(self, context):
     scn = context.scene
     turret_idx = int(scn.wot_turret_index) if scn.wot_turret_index.isdigit() else 0
     items = []
+    game_path = _wot_ui_game_path(context)
+    nation = getattr(scn, "wot_selected_nation", "")
     turrets = tank_xml_cache.get("turrets", [])
     if turrets and turret_idx < len(turrets):
         guns = turrets[turret_idx].get("guns", [])
         for i, gun in enumerate(guns):
-            items.append((str(i), f"Part {i} ({gun.get('name', 'Unknown')})", ""))
+            internal = gun.get('name', 'Unknown')
+            visible = resolve_wot_vehicle_label(game_path, nation, internal, gun.get('loc_key', ''))
+            items.append((str(i), f"Part {i} ({visible})", ""))
     return items if items else [("0", "None", "")]
 
 def get_dynamic_skins(self, context):
-    return [(s, s, "") for s in tank_xml_cache.get("skins", ["default"])]
+    game_path = _wot_ui_game_path(context)
+    scn = context.scene
+    nation = getattr(scn, "wot_selected_nation", "")
+    tank_id = ""
+    try:
+        if scn.wot_tank_list and 0 <= scn.wot_tank_list_index < len(scn.wot_tank_list):
+            tank_id = scn.wot_tank_list[scn.wot_tank_list_index].tank_id
+    except Exception:
+        pass
+    skins = tank_xml_cache.get("skins", ["default"])
+    labels = resolve_wot_skin_labels(game_path, nation, skins, tank_id)
+    return [(s, labels.get(s, s), "") for s in skins]
 
 def get_dynamic_lods(self, context):
     lods = tank_xml_cache.get("lods", ["lod0"])
@@ -242,7 +369,7 @@ def update_tank_parts(self, context):
 
 def analyze_tank_structure(self, context):
     global tank_xml_cache
-    tank_xml_cache = {"hull": {}, "chassis": [], "turrets": [], "skins": set(["default"]), "lods": set(["lod0"])}
+    tank_xml_cache = {"hull": {}, "chassis": [], "turrets": [], "skins": set(["default"]), "lods": set(["lod0"]), "xml_resource": "", "xml_source_path": ""}
     
     scn = context.scene
     if not scn.wot_tank_list or scn.wot_tank_list_index < 0: return
@@ -256,6 +383,9 @@ def analyze_tank_structure(self, context):
     if not xml_file_path: 
         print(f"[WoT XML Error] XML Dosyası Bulunamadı: {internal_xml_path}")
         return
+
+    tank_xml_cache["xml_resource"] = internal_xml_path.replace("\\", "/")
+    tank_xml_cache["xml_source_path"] = os.path.abspath(str(xml_file_path))
 
     try:
         with open(xml_file_path, "rb") as f:
@@ -310,9 +440,18 @@ def analyze_tank_structure(self, context):
         if chassis_root is not None:
             for ch_node in chassis_root:
                 if ch_node.tag in ('xmlns:xmlref', 'userString', 'shared'): continue
+                try:
+                    from .segmented_chassis import parse_chassis_spline_desc
+                    spline_desc = parse_chassis_spline_desc(ch_node)
+                except Exception as spline_exc:
+                    print(f"[WoT Segmented Chassis] splineDesc parse warning ({ch_node.tag}): {spline_exc}")
+                    spline_desc = []
+
                 tank_xml_cache["chassis"].append({
                     "name": ch_node.tag,
-                    "models": extract_models(ch_node)
+                    "loc_key": (ch_node.findtext("userString") or "").strip() or wot_vehicle_localization_key(nation, ch_node.tag),
+                    "models": extract_models(ch_node),
+                    "spline_desc": spline_desc,
                 })
 
         # 3. Turrets & Guns 
@@ -323,6 +462,7 @@ def analyze_tank_structure(self, context):
                 
                 turret_data = {
                     "name": tur_node.tag,
+                    "loc_key": (tur_node.findtext("userString") or "").strip() or wot_vehicle_localization_key(nation, tur_node.tag),
                     "models": extract_models(tur_node),
                     "guns": []
                 }
@@ -333,6 +473,7 @@ def analyze_tank_structure(self, context):
                         if gun_node.tag in ('xmlns:xmlref', 'userString', 'shared'): continue
                         turret_data["guns"].append({
                             "name": gun_node.tag,
+                            "loc_key": (gun_node.findtext("userString") or "").strip() or wot_vehicle_localization_key(nation, gun_node.tag),
                             "models": extract_models(gun_node)
                         })
                 
@@ -376,10 +517,11 @@ def update_tank_list(self, context):
     
     if not tank_db or t not in tank_db or n not in tank_db[t] or v not in tank_db[t][n]: return
         
-    for tank_id, display_name, is_locked in sorted(tank_db[t][n][v], key=lambda x: x[1]):
+    for tank_id, localization_key, is_locked in sorted(tank_db[t][n][v], key=lambda x: x[0]):
         item = scn.wot_tank_list.add()
         item.tank_id = tank_id
-        item.display_name = display_name
+        item.display_name = tank_id
+        item.localization_key = localization_key
         item.is_locked = is_locked
         
     scn.wot_tank_list_index = 0 
@@ -392,10 +534,11 @@ def update_tank_list(self, context):
     
     if not tank_db or t not in tank_db or n not in tank_db[t] or v not in tank_db[t][n]: return
         
-    for tank_id, display_name, is_locked in sorted(tank_db[t][n][v], key=lambda x: x[1]):
+    for tank_id, localization_key, is_locked in sorted(tank_db[t][n][v], key=lambda x: x[0]):
         item = scn.wot_tank_list.add()
         item.tank_id = tank_id
-        item.display_name = display_name
+        item.display_name = tank_id
+        item.localization_key = localization_key
         item.is_locked = is_locked
         
     scn.wot_tank_list_index = 0 
@@ -449,6 +592,7 @@ def get_static_types(self, context):
 
 # --- PATH VALIDATION & PREFERENCES ---
 def update_game_path_pref(self, context):
+    clear_wot_display_localization_cache()
     packages_dir = os.path.join(self.wot_game_path, "res", "packages")
     if os.path.exists(packages_dir):
         bpy.context.scene.wot_is_path_valid = True
@@ -495,6 +639,8 @@ class WoT_AddonPreferences(bpy.types.AddonPreferences):
         # --- SHORTCUT CONFIGURATION MENU ---
         layout.separator()
         layout.label(text="Shortcut Configuration:", icon='KEYINGSET')
+        if wot_vfs is not None:
+            wot_vfs.draw_explorer_shortcut_preferences(layout, context)
         wm = context.window_manager
         kc = wm.keyconfigs.user
         if kc:
@@ -559,12 +705,22 @@ class PREFERENCES_OT_wot_restore_keymap(bpy.types.Operator):
 class WoT_TankItem(bpy.types.PropertyGroup):
     tank_id: bpy.props.StringProperty()
     display_name: bpy.props.StringProperty()
+    localization_key: bpy.props.StringProperty()
     is_locked: bpy.props.BoolProperty()
 
 class WOT_UL_TankList(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        if item.is_locked: layout.label(text=item.display_name, icon='LOCKED')
-        else: layout.label(text=item.display_name)
+        # Presentation-only localization: ids/database/import behavior stay native.
+        # Blender calls this only for rows it is actually drawing; resolver results
+        # are cached after the first lookup.
+        visible_name = resolve_wot_vehicle_label(
+            _wot_ui_game_path(context),
+            getattr(context.scene, "wot_selected_nation", ""),
+            item.display_name or item.tank_id,
+            item.localization_key,
+        )
+        if item.is_locked: layout.label(text=visible_name, icon='LOCKED')
+        else: layout.label(text=visible_name)
 
 class VIEW3D_PT_wot_import_panel(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
@@ -607,16 +763,32 @@ class VIEW3D_PT_wot_import_panel(bpy.types.Panel):
         box.prop(scn, "wot_gun_index", text="Gun")
         
         box = layout.box()
-        box.label(text="Model State & Skin:")
+        box.label(text="Model State:" if scn.wot_model_state == 'HAVOK' else "Model State & Skin:")
         box.row().prop(scn, "wot_model_state", expand=True)
-        box.prop(scn, "wot_selected_skin", text="Skin")
-        
-        box.label(text="Available LODs:")
-        box.row().prop(scn, "wot_selected_lod", expand=True)
-
+        if scn.wot_model_state == 'HAVOK':
+            mode_box=box.column(align=True)
+            mode_box.label(text='Havok Import Mode:')
+            mode_box.prop(scn, 'wot_havok_import_mode', expand=True)
+            if wot_havok is not None:
+                parts_box=box.column(align=True)
+                parts_box.label(text='Havok Parts:')
+                for names in (('Chassis','Hull'),('Turret','Gun')):
+                    part_row=parts_box.row(align=True)
+                    for name in names:
+                        part_row.prop(scn, 'wot_havok_import_'+name.lower(), text=name)
+                if not wot_havok.selected_tank_parts(scn):
+                    parts_box.label(text='Select at least one part', icon='INFO')
+        else:
+            box.prop(scn, "wot_selected_skin", text="Skin")
+            box.label(text="Available LODs:")
+            box.row().prop(scn, "wot_selected_lod", expand=True)
         layout.separator()
+        if scn.wot_model_state != 'HAVOK':
+            layout.prop(scn, "wot_segmented_chassis", text="Segmented Chassis")
         row = layout.row()
         row.scale_y = 1.5
+        if scn.wot_model_state == 'HAVOK' and wot_havok is not None:
+            row.enabled=bool(wot_havok.selected_tank_parts(scn))
         row.operator("import_model.dummy_load", text="LOAD", icon='IMPORT')
 
 def extract_tank_files(game_path, tier, pkg_nation, tank_id, state, lod, skin, temp_dir):
@@ -687,20 +859,13 @@ def import_and_get_root(col, internal_path, finder, context):
         if obj.type == 'ARMATURE': 
             obj.hide_set(False) 
             obj["bw_export_filename"] = os.path.splitext(os.path.basename(found_path))[0]
+            # Exact model source/resource metadata is also used by standalone
+            # .anim_processed export. It does not change normal model export.
+            obj["bw_model_source_path"] = str(internal_path).replace("\\", "/")
+            obj["bw_model_resource_path"] = str(internal_path).replace("\\", "/")
             if finder.last_found_pkg: context['last_pkg'] = finder.last_found_pkg
             return obj
     return None
-
-class Import_WoT_Sequence(bpy.types.Operator, ImportHelper):
-    bl_idname = "import_scene.wot_sequence"
-    bl_label = "Import BigWorld Sequence (.seq)"
-    bl_options = {'PRESET', 'UNDO'}
-    
-    filename_ext = ".seq"
-    filter_glob: bpy.props.StringProperty(default="*.seq", options={'HIDDEN'})
-    
-    def execute(self, context):
-        return load_bw_sequence(self.filepath)
 
 class Import_WoT_Dummy_Load(bpy.types.Operator):
     bl_idname = "import_model.dummy_load"
@@ -713,6 +878,24 @@ class Import_WoT_Dummy_Load(bpy.types.Operator):
             self.report({'WARNING'}, "Select a tank from the list!")
             return {'CANCELLED'}
 
+        if scn.wot_model_state == 'HAVOK':
+            if wot_havok is None:
+                self.report({'ERROR'}, 'Havok integration unavailable; see Blender console')
+                return {'CANCELLED'}
+            if not wot_havok.selected_tank_parts(scn):
+                self.report({'INFO'}, 'Select at least one Havok part')
+                return {'CANCELLED'}
+            tank_id = scn.wot_tank_list[scn.wot_tank_list_index].tank_id
+            pkg_nation = NATION_ICON_MAP.get(scn.wot_selected_nation, scn.wot_selected_nation)
+            try:
+                _, parts = wot_havok.import_tank(context, scn, tank_xml_cache,
+                    tank_id, pkg_nation, _global_finder)
+                self.report({'INFO'}, 'Imported %d Havok armatures' % len(parts))
+                return {'FINISHED'}
+            except Exception as exc:
+                traceback.print_exc()
+                self.report({'ERROR'}, str(exc)[:230])
+                return {'CANCELLED'}
         finder = _global_finder
         import_ctx = {'last_pkg': None}
         col = context.view_layer.active_layer_collection.collection
@@ -731,6 +914,13 @@ class Import_WoT_Dummy_Load(bpy.types.Operator):
             tank_master["bw_export_base_path"] = f"vehicles/{pkg_nation}/{tank_id}/{state_folder}/"
         else:
             tank_master["bw_export_base_path"] = f"vehicles/{pkg_nation}/{tank_id}/_skins/{skin}/{state_folder}/"
+        # Exact descriptor metadata is required by segmented-track XML export.
+        tank_master["wot_vehicle_xml_resource"] = str(tank_xml_cache.get("xml_resource", "") or "")
+        tank_master["wot_vehicle_xml_source_path"] = str(tank_xml_cache.get("xml_resource", "") or "")
+        tank_master["wot_vehicle_id"] = tank_id
+        tank_master["wot_vehicle_nation"] = scn.wot_selected_nation
+        tank_master["wot_segment_skin"] = skin
+        tank_master["wot_imported_lod"] = selected_lod
         # Path Resolver Helper
         def get_model_path(part_models_dict):
             if not part_models_dict: return None
@@ -772,8 +962,41 @@ class Import_WoT_Dummy_Load(bpy.types.Operator):
         chassis_list = tank_xml_cache.get("chassis", [])
         chassis_obj = None
         if chassis_list and ch_idx < len(chassis_list):
-            ch_path = get_model_path(chassis_list[ch_idx].get("models", {}))
+            chassis_data = chassis_list[ch_idx]
+            ch_path = get_model_path(chassis_data.get("models", {}))
             chassis_obj = load_part(ch_path, "Chassis", tank_master)
+            if chassis_obj is not None:
+                chassis_obj["wot_chassis_name"] = str(chassis_data.get("name", "") or "")
+                chassis_obj["wot_vehicle_xml_resource"] = str(tank_master.get("wot_vehicle_xml_resource", "") or "")
+                chassis_obj["wot_vehicle_xml_source_path"] = str(tank_master.get("wot_vehicle_xml_source_path", "") or "")
+                chassis_obj["wot_vehicle_id"] = tank_id
+                chassis_obj["wot_vehicle_nation"] = scn.wot_selected_nation
+                chassis_obj["wot_segment_skin"] = skin
+                chassis_obj["wot_imported_lod"] = selected_lod
+
+            if bool(getattr(scn, "wot_segmented_chassis", True)):
+                if scn.wot_model_state != "NORMAL":
+                    # The WoT client itself creates spline tracks only for the
+                    # undamaged appearance. Crashed chassis stays on its normal
+                    # damaged/broken-track model.
+                    print("[WoT Segmented Chassis] Crashed model selected; using the normal crashed chassis mesh.")
+                elif chassis_obj is not None and chassis_data.get("spline_desc"):
+                    try:
+                        from .segmented_chassis import build_segmented_chassis_tracks
+                        seg_ok, seg_message = build_segmented_chassis_tracks(
+                            collection=col,
+                            chassis_obj=chassis_obj,
+                            spline_pairs=chassis_data.get("spline_desc", []),
+                            skin=skin,
+                            finder=finder,
+                            import_context=import_ctx,
+                        )
+                        if seg_ok:
+                            print(f"[WoT Segmented Chassis] {seg_message}")
+                        else:
+                            print(f"[WoT Segmented Chassis] fallback to normal chassis: {seg_message}")
+                    except Exception as seg_exc:
+                        print(f"[WoT Segmented Chassis] fallback to normal chassis: {seg_exc}")
 
         wm.progress_update(50)
         hull_path = get_model_path(tank_xml_cache.get("hull", {}))
@@ -816,32 +1039,1094 @@ class WOT_OT_LiveSandbox(bpy.types.Operator):
 def menu_func_window_sandbox(self, context):
     self.layout.separator()
     self.layout.operator(WOT_OT_LiveSandbox.bl_idname, icon='PLAY')
+# --- WOT MODEL MATERIAL EDITOR HELPERS ---
+
+_WOT_MATERIAL_SLOT_STATE = {}
+_WOT_MATERIAL_POPUP_PENDING = False
+_WOT_MATERIAL_POPUP_MODE = 'EMPTY'
+_WOT_MATERIAL_SYNC_PENDING = {}
+_WOT_MATERIAL_SYNC_TIMER_RUNNING = False
+_WOT_NODETREE_MATERIAL_CACHE = {}
+_WOT_MATERIAL_RECENT = {}
+_WOT_MATERIAL_RECENT_LIMIT = 6
+_WOT_MATERIAL_MSGBUS_OWNER = object()
+_WOT_MATERIAL_SOCKET_MSGBUS_OWNERS = {}
+_WOT_NODETREE_NODE_COUNTS = {}
+
+_WOT_SHADER_PRESETS = (
+    ('PBS_TANK_SKINNED', 'PBS Tank Skinned', 'shaders/std_effects/PBS_tank_skinned.fx'),
+    ('PBS_TANK', 'PBS Tank', 'shaders/std_effects/PBS_tank.fx'),
+    ('LIGHTONLY_SKINNED', 'LightOnly Skinned', 'shaders/std_effects/lightonly_skinned.fx'),
+    ('LIGHTONLY', 'LightOnly', 'shaders/std_effects/lightonly.fx'),
+    ('CUSTOM', 'Custom FX Path', ''),
+)
+
+
+def _shader_path_for_preset(preset, custom_path=''):
+    for ident, _label, path in _WOT_SHADER_PRESETS:
+        if ident == preset:
+            return (custom_path if ident == 'CUSTOM' else path) or 'shaders/std_effects/PBS_tank_skinned.fx'
+    return custom_path or 'shaders/std_effects/PBS_tank_skinned.fx'
+
+
+def _wot_material_has_vertex_color(obj):
+    try:
+        return bool(obj and obj.type == 'MESH' and len(obj.data.color_attributes) > 0)
+    except Exception:
+        return False
+
+
+def _wot_material_default_props(shader_path):
+    """Return editor defaults that match the existing shader scripts/exporter."""
+    path = str(shader_path or '').lower()
+    if 'lightonly' in path or 'vector_animation' in path:
+        return {
+            'textures': {
+                'diffuseMap': '',
+                'rampFreshnelMap': '',
+            },
+            'bools': {
+                'alphaFreshnelEnable': False,
+                'alphaTestEnable': False,
+            },
+            'ints': {
+                'destBlend': 1,
+            },
+            'floats': {
+                'alphaFadeAmountSoft': 1.0,
+            },
+            'vectors': {
+                'lightMultipliers': (1.0, 1.0, 1.0, 1.0),
+                'diffuseUVSpeedAlphaOffset': (0.0, 0.0, 0.0, 0.0),
+                'TintlColor': (1.0, 1.0, 1.0, 1.0),
+                'FreshnelColor': (1.0, 1.0, 1.0, 1.0),
+            },
+        }
+    try:
+        from .shaders import pbs_tank
+        defaults = pbs_tank.DEFAULTS
+        uv = tuple(float(v) for v in pbs_tank.DEFAULT_DETAIL_UV_TILING)
+        ratio = tuple(float(v) for v in pbs_tank.DEFAULT_TILING_RATIO) + (0.0, 0.0)
+    except Exception:
+        defaults = {}
+        uv = (8.416438, 4.208219, 0.0, 0.0)
+        ratio = (1.0, 0.5, 0.0, 0.0)
+    return {
+        'textures': {
+            'diffuseMap': '',
+            'normalMap': '',
+            'metallicGlossMap': '',
+            'excludeMaskAndAOMap': '',
+            'metallicDetailMap': '',
+            'DetailsMaps': '',
+        },
+        'bools': {
+            'alphaTestEnable': bool(defaults.get('alphaTestEnable', 0.0)),
+            'g_useDetailMetallic': bool(defaults.get('g_useDetailMetallic', 1.0)),
+        },
+        'ints': {
+            'alphaReference': int(round(float(defaults.get('alphaReference', 128.0)))),
+        },
+        'floats': {
+            'g_detailPowerGloss': float(defaults.get('g_detailPowerGloss', 0.35)),
+            'g_detailPowerAlbedo': float(defaults.get('g_detailPowerAlbedo', 0.11)),
+            'g_maskBias': float(defaults.get('g_maskBias', 0.18)),
+            'g_detailPower': float(defaults.get('g_detailPower', 5.0)),
+            'g_defaultDetail': float(defaults.get('g_defaultDetail', 0.0)),
+            'g_dirtLevel': float(defaults.get('g_dirtLevel', 0.46)),
+            'g_glossMin': float(defaults.get('g_glossMin', 0.22)),
+            'g_glossMax': float(defaults.get('g_glossMax', 0.75)),
+            'pbs_tank_detail_rb_swap': float(defaults.get('pbs_tank_detail_rb_swap', 1.0)),
+            'pbs_tank_micro_normal_strength': float(defaults.get('pbs_tank_micro_normal_strength', 0.12)),
+            'pbs_tank_t2da_overlay_strength': float(defaults.get('pbs_tank_t2da_overlay_strength', 0.55)),
+            'pbs_tank_t2da_second_sample_blend': float(defaults.get('pbs_tank_t2da_second_sample_blend', 0.35)),
+        },
+        'vectors': {
+            'g_detailUVTiling': uv,
+            'g_tilingRatio': ratio[:4],
+        },
+    }
+
+
+def _set_node_custom_color(node, color):
+    try:
+        node.use_custom_color = True
+        node.color = color
+    except Exception:
+        pass
+
+
+def _build_wot_material_nodes(mat, obj=None, *, shader_path='', texture_overrides=None, include_defaults=True, vertex_color='AUTO'):
+    """Build a real editable WoT shader graph using the same shader scripts as import.
+
+    This is deliberately a constructor, not a second shading system.  The node
+    names and typed material state are the exact names consumed by the current
+    model exporter and by pbs_tank/lightonly setup_nodes().
+    """
+    if mat is None:
+        return
+    shader_path = str(shader_path or 'shaders/std_effects/PBS_tank_skinned.fx')
+    mat.use_nodes = True
+    try:
+        mat.wot_material_initialized = True
+        mat.BigWorld_Shader_Path = shader_path
+    except Exception:
+        pass
+
+    schema = _wot_material_default_props(shader_path) if include_defaults else {
+        'textures': {}, 'bools': {}, 'ints': {}, 'floats': {}, 'vectors': {}
+    }
+    texture_overrides = dict(texture_overrides or {})
+    for key, value in texture_overrides.items():
+        if key:
+            schema.setdefault('textures', {})[key] = str(value or '').replace('\\', '/')
+
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    nodes.clear()
+
+    out = nodes.new('ShaderNodeOutputMaterial')
+    out.name = 'Material Output'
+    out.location = (700, 80)
+    bsdf = nodes.new('ShaderNodeBsdfPrincipled')
+    bsdf.name = 'Principled BSDF'
+    bsdf.location = (380, 80)
+    try:
+        links.new(bsdf.outputs.get('BSDF') or bsdf.outputs[0], out.inputs.get('Surface') or out.inputs[0])
+    except Exception:
+        pass
+
+    frame_tex = nodes.new('NodeFrame'); frame_tex.name = 'BW_FRAME_Textures'; frame_tex.label = 'BW TEXTURE PARAMETERS'; frame_tex.location = (-2600, 1000); _set_node_custom_color(frame_tex, (0.55, 0.24, 0.85))
+    frame_bool = nodes.new('NodeFrame'); frame_bool.name = 'BW_FRAME_Bools'; frame_bool.label = 'BW BOOL PARAMETERS'; frame_bool.location = (-2600, 2200); _set_node_custom_color(frame_bool, (0.18, 0.32, 0.95))
+    frame_vec = nodes.new('NodeFrame'); frame_vec.name = 'BW_FRAME_Vector4'; frame_vec.label = 'BW VECTOR4 PARAMETERS'; frame_vec.location = (-2600, -1200); _set_node_custom_color(frame_vec, (0.14, 0.62, 0.36))
+    frame_float = nodes.new('NodeFrame'); frame_float.name = 'BW_FRAME_Floats'; frame_float.label = 'BW FLOAT PARAMETERS'; frame_float.location = (-2600, -2500); _set_node_custom_color(frame_float, (0.95, 0.55, 0.18))
+    frame_int = nodes.new('NodeFrame'); frame_int.name = 'BW_FRAME_Ints'; frame_int.label = 'BW INT PARAMETERS'; frame_int.location = (-2600, -3600); _set_node_custom_color(frame_int, (0.85, 0.25, 0.20))
+
+    y = 0
+    for name, resource in sorted(schema.get('textures', {}).items()):
+        node = nodes.new('ShaderNodeTexImage')
+        node.name = name; node.label = name; node.parent = frame_tex; node.location = (40, y)
+        _set_node_custom_color(node, (0.55, 0.24, 0.85))
+        try: node.extension = 'REPEAT'
+        except Exception: pass
+        # If the user deliberately supplied a local Blender-readable file, use
+        # it immediately. WoT resource directories remain in the typed material state only.
+        path = str(resource or '')
+        if path:
+            try:
+                abs_path = bpy.path.abspath(path)
+                if os.path.isfile(abs_path):
+                    node.image = bpy.data.images.load(abs_path, check_existing=True)
+            except Exception:
+                pass
+        y -= 320
+
+    y = 0
+    for name, value in sorted(schema.get('bools', {}).items()):
+        node = nodes.new('ShaderNodeValue'); node.name = name; node.label = name; node.parent = frame_bool; node.location = (40, y)
+        node.outputs[0].default_value = 1.0 if value else 0.0; _set_node_custom_color(node, (0.18, 0.32, 0.95)); y -= 120
+
+    y = 0
+    for name, value in sorted(schema.get('vectors', {}).items()):
+        vals = list(value)[:4]
+        while len(vals) < 4: vals.append(0.0)
+        xyz = nodes.new('ShaderNodeCombineXYZ'); xyz.name = name + '.xyz'; xyz.label = name + '.xyz'; xyz.parent = frame_vec; xyz.location = (40, y)
+        xyz.inputs[0].default_value = float(vals[0]); xyz.inputs[1].default_value = float(vals[1]); xyz.inputs[2].default_value = float(vals[2]); _set_node_custom_color(xyz, (0.14, 0.62, 0.36))
+        w = nodes.new('ShaderNodeValue'); w.name = name + '.w'; w.label = name + '.w'; w.parent = frame_vec; w.location = (340, y); w.outputs[0].default_value = float(vals[3]); _set_node_custom_color(w, (0.14, 0.62, 0.36))
+        y -= 210
+
+    y = 0
+    for name, value in sorted(schema.get('ints', {}).items()):
+        node = nodes.new('ShaderNodeValue'); node.name = name; node.label = name; node.parent = frame_int; node.location = (40, y)
+        node.outputs[0].default_value = float(int(value)); _set_node_custom_color(node, (0.85, 0.25, 0.20)); y -= 120
+
+    y = 0
+    for name, value in sorted(schema.get('floats', {}).items()):
+        node = nodes.new('ShaderNodeValue'); node.name = name; node.label = name; node.parent = frame_float; node.location = (40, y)
+        node.outputs[0].default_value = float(value); _set_node_custom_color(node, (0.95, 0.55, 0.18)); y -= 120
+
+    want_vcol = vertex_color == 'ON' or (vertex_color == 'AUTO' and _wot_material_has_vertex_color(obj))
+    if want_vcol:
+        node = nodes.new('ShaderNodeAttribute')
+        node.name = 'VertexColor'; node.label = 'VertexColor'; node.location = (-1650, -3100)
+        try:
+            attrs = obj.data.color_attributes if obj and obj.type == 'MESH' else None
+            node.attribute_name = attrs.active_color.name if attrs and attrs.active_color else 'BPVScolour'
+        except Exception:
+            node.attribute_name = 'BPVScolour'
+        _set_node_custom_color(node, (0.25, 0.55, 1.0))
+
+    # Use the exact same shader registry that imported materials use.
+    try:
+        from .shaders.shader_registry import SHADER_SCRIPT_MAP
+        lower = shader_path.lower()
+        script = None
+        for key, candidate in SHADER_SCRIPT_MAP.items():
+            if key.lower() in lower:
+                script = candidate
+                break
+        if script is None:
+            script = SHADER_SCRIPT_MAP.get('pbs_tank')
+        if script is not None:
+            script.setup_nodes(mat, nodes, links)
+    except Exception as exc:
+        print('[WoT Material] shader graph setup failed:', exc)
+
+    # Build the typed WoT Model Material state from the graph.  Texture paths
+    # are directories only; Image datablock names remain authoritative.
+    try:
+        for prop_name, resource in schema.get('textures', {}).items():
+            item = wot_find_material_item(mat, prop_name, 'TEXTURE')
+            if item is None:
+                item = wot_add_property_nodes(mat, 'TEXTURE', prop_name)
+            if item is not None and resource:
+                from .wot_material_state import set_texture_metadata
+                set_texture_metadata(mat, prop_name, resource)
+        wot_sync_material_schema(mat, cleanup_orphans=False)
+        _refresh_wot_material_socket_msgbus(mat)
+    except Exception as exc:
+        print('[WoT Material] typed-state sync failed:', exc)
+
+
+def _wot_active_material_slot_is_empty(obj):
+    try:
+        if obj is None or obj.type != 'MESH' or len(obj.material_slots) <= 0:
+            return False
+        idx = int(obj.active_material_index)
+        return 0 <= idx < len(obj.material_slots) and obj.material_slots[idx].material is None
+    except Exception:
+        return False
+
+
+def _invoke_wot_material_popup():
+    global _WOT_MATERIAL_POPUP_PENDING, _WOT_MATERIAL_POPUP_MODE
+    try:
+        obj = bpy.context.active_object
+        if _is_wot_model_mesh_object(obj):
+            if _WOT_MATERIAL_POPUP_MODE == 'EXISTING':
+                mat = obj.active_material
+                if mat is not None and not bool(getattr(mat, 'wot_material_initialized', False)):
+                    bpy.ops.material.wot_add_bigworld(
+                        'INVOKE_DEFAULT', reuse_active_material=True,
+                        material_name=str(mat.name or 'WoT_Material')
+                    )
+            elif _wot_active_material_slot_is_empty(obj):
+                bpy.ops.material.wot_add_bigworld('INVOKE_DEFAULT', fill_active_empty_slot=True)
+    except Exception as exc:
+        print('[WoT Material] creation dialog failed:', exc)
+    _WOT_MATERIAL_POPUP_PENDING = False
+    _WOT_MATERIAL_POPUP_MODE = 'EMPTY'
+    return None
+
+
+def _wot_material_slot_state(obj):
+    if not _is_wot_model_mesh_object(obj):
+        return None
+    count = len(obj.material_slots)
+    active_index = int(obj.active_material_index) if count else -1
+    active_mat = obj.active_material
+    mat_ptr = int(active_mat.as_pointer()) if active_mat is not None else 0
+    return (count, active_index, mat_ptr)
+
+
+def _remember_wot_material_slot_state(obj):
+    try:
+        state = _wot_material_slot_state(obj)
+        if state is not None:
+            _WOT_MATERIAL_SLOT_STATE[int(obj.as_pointer())] = state
+    except Exception:
+        pass
+
+
+def _wot_material_slot_changed(obj):
+    """React to Blender's native material-slot '+' only when the object changes."""
+    global _WOT_MATERIAL_POPUP_PENDING, _WOT_MATERIAL_POPUP_MODE
+    if obj is None or obj != getattr(bpy.context, 'active_object', None):
+        return
+    try:
+        state = _wot_material_slot_state(obj)
+        if state is None:
+            return
+        ptr = int(obj.as_pointer())
+        previous = _WOT_MATERIAL_SLOT_STATE.get(ptr)
+        _WOT_MATERIAL_SLOT_STATE[ptr] = state
+        if previous is None:
+            return
+        count, _active_index, _mat_ptr = state
+        old_count, _old_index, _old_mat_ptr = previous
+        if count <= old_count or _WOT_MATERIAL_POPUP_PENDING:
+            return
+        try:
+            newest = count - 1
+            obj.active_material_index = newest
+            newest_mat = obj.material_slots[newest].material if newest >= 0 else None
+        except Exception:
+            newest_mat = obj.active_material
+        if newest_mat is None and _wot_active_material_slot_is_empty(obj):
+            _WOT_MATERIAL_POPUP_MODE = 'EMPTY'
+            _WOT_MATERIAL_POPUP_PENDING = True
+            bpy.app.timers.register(_invoke_wot_material_popup, first_interval=0.01)
+        elif newest_mat is not None and not bool(getattr(newest_mat, 'wot_material_initialized', False)):
+            _WOT_MATERIAL_POPUP_MODE = 'EXISTING'
+            _WOT_MATERIAL_POPUP_PENDING = True
+            bpy.app.timers.register(_invoke_wot_material_popup, first_interval=0.01)
+    except Exception:
+        pass
+
+def _is_wot_model_mesh_object(obj):
+    if obj is None or obj.type != 'MESH' or obj.get('hk_easy_box') or obj.get('wot_havok_editor_node'):
+        return False
+    if bool(obj.get("wot_model_mesh", False)):
+        return True
+    cur = obj.parent
+    while cur is not None:
+        if cur.type == 'ARMATURE' and (bool(cur.get("wot_model_root", False)) or "bw_model_source_path" in cur):
+            return True
+        cur = cur.parent
+    return False
+
+
+def _update_bigworld_shader_path(mat, context):
+    try:
+        mat.wot_material_initialized = True
+    except Exception:
+        pass
+
+
+def _ensure_wot_material_defaults(mat):
+    if mat is None:
+        return
+    try:
+        wot_migrate_legacy_material(mat)
+    except Exception:
+        pass
+    try:
+        if not str(mat.BigWorld_Shader_Path or ''):
+            mat.BigWorld_Shader_Path = "shaders/std_effects/PBS_tank_skinned.fx"
+    except Exception:
+        pass
+
+
+def _wot_shader_menu_items(_op, _context):
+    # Reuse the exact export shader choices, preserving full resource paths.
+    return SHADER_ITEMS
+
+
+class WOT_OT_AddBigWorldMaterial(bpy.types.Operator):
+    bl_idname = "material.wot_add_bigworld"
+    bl_label = "New WoT Model Material"
+    bl_description = "Create a BigWorld material and build its initial WoT shader node graph"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    material_name: bpy.props.StringProperty(name="Material Name", default="WoT_Material")
+    shader_preset: bpy.props.EnumProperty(
+        name="Shader Preset",
+        items=[(ident, label, path) for ident, label, path in _WOT_SHADER_PRESETS],
+        default='PBS_TANK_SKINNED',
+    )
+    custom_shader_path: bpy.props.StringProperty(name="Custom FX Shader", default="shaders/std_effects/PBS_tank_skinned.fx")
+    custom_shader_mode: bpy.props.EnumProperty(
+        name='Custom Shader Input',
+        items=(('LIST', 'From Game List', ''), ('MANUAL', 'Manual', '')),
+        default='MANUAL',
+    )
+    custom_shader_choice: bpy.props.EnumProperty(name='Shader', items=_wot_shader_menu_items)
+    create_default_properties: bpy.props.BoolProperty(name="Create Default WoT Properties", default=True)
+    build_shader_nodes: bpy.props.BoolProperty(name="Build Shader Node Connections", default=True)
+    vertex_color_mode: bpy.props.EnumProperty(
+        name="Vertex Color",
+        items=(('AUTO', 'Auto', 'Use the mesh color attribute when present'),
+               ('ON', 'Enabled', 'Create VertexColor input even if the mesh currently has none'),
+               ('OFF', 'Disabled', 'Do not create a VertexColor input')),
+        default='AUTO',
+    )
+    diffuse_map: bpy.props.StringProperty(name="diffuseMap", default="")
+    normal_map: bpy.props.StringProperty(name="normalMap", default="")
+    gmm_map: bpy.props.StringProperty(name="metallicGlossMap", default="")
+    ao_map: bpy.props.StringProperty(name="excludeMaskAndAOMap", default="")
+    metallic_detail_map: bpy.props.StringProperty(name="metallicDetailMap", default="")
+    details_map: bpy.props.StringProperty(name="DetailsMaps", default="")
+    fill_active_empty_slot: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
+    reuse_active_material: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        return _is_wot_model_mesh_object(context.active_object)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=560)
+
+    def draw(self, context):
+        layout = self.layout
+        main = layout.box()
+        main.label(text="WoT Model Material", icon='MATERIAL')
+        main.prop(self, "material_name")
+        main.prop(self, "shader_preset")
+        if self.shader_preset == 'CUSTOM':
+            main.prop(self, 'custom_shader_mode', expand=True)
+            if self.custom_shader_mode == 'LIST':
+                main.prop(self, 'custom_shader_choice', text='FX')
+            else:
+                from .wot_vfs.path_picker import draw_operator_path
+                draw_operator_path(main, self, 'custom_shader_path', kind='SHADER')
+
+        setup = layout.box()
+        setup.label(text="Initial Shader Setup", icon='NODETREE')
+        setup.prop(self, "build_shader_nodes")
+        setup.prop(self, "create_default_properties")
+        setup.prop(self, "vertex_color_mode", expand=True)
+
+        shader_path = _shader_path_for_preset(
+            self.shader_preset,
+            self.custom_shader_choice if self.shader_preset == 'CUSTOM' and self.custom_shader_mode == 'LIST' else self.custom_shader_path,
+        )
+        if 'pbs_tank' in shader_path.lower():
+            tex = layout.box()
+            tex.label(text="Initial Texture Resources", icon='TEXTURE')
+            from .wot_vfs.path_picker import draw_operator_path
+            draw_operator_path(tex, self, 'diffuse_map', kind='TEXTURE')
+            from .wot_vfs.path_picker import draw_operator_path
+            draw_operator_path(tex, self, 'normal_map', kind='TEXTURE')
+            from .wot_vfs.path_picker import draw_operator_path
+            draw_operator_path(tex, self, 'gmm_map', kind='TEXTURE')
+            from .wot_vfs.path_picker import draw_operator_path
+            draw_operator_path(tex, self, 'ao_map', kind='TEXTURE')
+            from .wot_vfs.path_picker import draw_operator_path
+            draw_operator_path(tex, self, 'metallic_detail_map', kind='TEXTURE')
+            from .wot_vfs.path_picker import draw_operator_path
+            draw_operator_path(tex, self, 'details_map', kind='TEXTURE')
+        elif 'lightonly' in shader_path.lower():
+            tex = layout.box()
+            tex.label(text="Initial Texture Resource", icon='TEXTURE')
+            from .wot_vfs.path_picker import draw_operator_path
+            draw_operator_path(tex, self, 'diffuse_map', kind='TEXTURE')
+
+        layout.label(text="The same node/property schema used by imported WoT materials will be created.", icon='INFO')
+        layout.label(text="All values have valid defaults; press OK to create immediately.", icon='INFO')
+
+    def execute(self, context):
+        obj = context.active_object
+        if not _is_wot_model_mesh_object(obj):
+            return {'CANCELLED'}
+        name = self.material_name.strip() or "WoT_Material"
+        shader_path = _shader_path_for_preset(
+            self.shader_preset,
+            self.custom_shader_choice if self.shader_preset == 'CUSTOM' and self.custom_shader_mode == 'LIST' else self.custom_shader_path,
+        )
+        if self.reuse_active_material and obj.active_material is not None:
+            mat = obj.active_material
+            try:
+                mat.name = name
+            except Exception:
+                pass
+        else:
+            mat = bpy.data.materials.new(name)
+        mat.use_nodes = True
+        try:
+            mat.wot_material_initialized = True
+            mat.BigWorld_Shader_Path = shader_path
+        except Exception:
+            pass
+
+        texture_overrides = {}
+        if self.diffuse_map.strip(): texture_overrides['diffuseMap'] = self.diffuse_map.strip()
+        if self.normal_map.strip(): texture_overrides['normalMap'] = self.normal_map.strip()
+        if self.gmm_map.strip(): texture_overrides['metallicGlossMap'] = self.gmm_map.strip()
+        if self.ao_map.strip(): texture_overrides['excludeMaskAndAOMap'] = self.ao_map.strip()
+        if self.metallic_detail_map.strip(): texture_overrides['metallicDetailMap'] = self.metallic_detail_map.strip()
+        if self.details_map.strip(): texture_overrides['DetailsMaps'] = self.details_map.strip()
+
+        # Initial texture fields accept either a WoT/Windows directory or a
+        # selected DDS. A DDS resolves to its containing directory for the WoT
+        # exporter; the packed Image and source format are applied after the
+        # node graph exists. Never write a temporary Windows path to a material.
+        from .wot_vfs.material_texture import resource_location, assign_texture
+        dds_overrides = {name: value for name, value in texture_overrides.items()
+                         if str(value).strip().lower().endswith('.dds')}
+        for prop_name, source in list(texture_overrides.items()):
+            directory, _dds = resource_location(source, context)
+            texture_overrides[prop_name] = directory
+
+        if self.build_shader_nodes:
+            _build_wot_material_nodes(
+                mat, obj,
+                shader_path=shader_path,
+                texture_overrides=texture_overrides,
+                include_defaults=bool(self.create_default_properties),
+                vertex_color=self.vertex_color_mode,
+            )
+        else:
+            mat.wot_material_initialized = True
+            if self.create_default_properties:
+                schema = _wot_material_default_props(shader_path)
+                schema['textures'].update(texture_overrides)
+                for prop, value in schema.get('textures', {}).items():
+                    wot_add_property_nodes(mat, 'TEXTURE', prop, imported_path=value)
+                for prop, value in schema.get('bools', {}).items():
+                    wot_add_property_nodes(mat, 'BOOL', prop, bool_value=bool(value))
+                for prop, value in schema.get('ints', {}).items():
+                    wot_add_property_nodes(mat, 'INT', prop, int_value=int(value))
+                for prop, value in schema.get('floats', {}).items():
+                    wot_add_property_nodes(mat, 'FLOAT', prop, float_value=float(value))
+                for prop, value in schema.get('vectors', {}).items():
+                    wot_add_property_nodes(mat, 'VECTOR4', prop, vector_value=value)
+
+        # Assign packed DDS images after creation (both graph and no-graph
+        # modes). Do not change the chosen export directory when only a folder
+        # was selected. Format is read from the DDS header, not inferred.
+        for prop_name, dds_path in dds_overrides.items():
+            try:
+                assign_texture(mat, prop_name, dds_path, context)
+            except Exception as exc:
+                self.report({'WARNING'}, 'DDS %s: %s' % (prop_name, exc))
+
+        # If this dialog was opened by Blender's native material-slot '+' button,
+        # fill that exact empty slot. Otherwise create a normal new slot.
+        if self.reuse_active_material and obj.active_material == mat:
+            pass
+        elif self.fill_active_empty_slot and _wot_active_material_slot_is_empty(obj):
+            try:
+                obj.data.materials[obj.active_material_index] = mat
+            except Exception:
+                obj.data.materials.append(mat)
+                obj.active_material_index = len(obj.data.materials) - 1
+        else:
+            obj.data.materials.append(mat)
+            obj.active_material_index = len(obj.data.materials) - 1
+
+        obj["wot_model_mesh"] = True
+        if "bw_renderSet_tawso" not in obj:
+            obj["bw_renderSet_tawso"] = True
+        try:
+            _WOT_MATERIAL_SLOT_STATE[int(obj.as_pointer())] = (
+                len(obj.material_slots), int(obj.active_material_index), int(mat.as_pointer())
+            )
+        except Exception:
+            pass
+        return {'FINISHED'}
+
+
+def _context_wot_material(context):
+    mat = getattr(context, "material", None)
+    if mat is not None:
+        return mat
+    obj = getattr(context, "active_object", None)
+    if obj is not None:
+        try:
+            return obj.active_material
+        except Exception:
+            pass
+    space = getattr(context, "space_data", None)
+    if space is not None:
+        try:
+            if getattr(space, "tree_type", "") == 'ShaderNodeTree':
+                return getattr(space, "id", None)
+        except Exception:
+            pass
+    return None
+
+
+# Add Property chooser: lists are precomputed from the embedded catalogue.
+# Shader AND type must match (never include properties used only by other shaders).
+# No file access, scanning, polling or shader rebuilds in UI draw callbacks.
+_WOT_PROPERTY_ENUM_CACHE = {}
+
+
+def _wot_property_dialog_material(context):
+    """Use the pinned Shader Editor material when relevant; otherwise the panel material.
+
+    This is limited to the new Add Property dialog, leaving all other editor
+    and material synchronization behavior unchanged.
+    """
+    if context is None:
+        return None
+    space = getattr(context, 'space_data', None)
+    if space is not None and getattr(space, 'tree_type', '') == 'ShaderNodeTree':
+        editor_mat = getattr(space, 'id', None)
+        if isinstance(editor_mat, bpy.types.Material):
+            return editor_mat
+    return _context_wot_material(context)
+
+
+def _wot_current_material_shader(context):
+    mat = _wot_property_dialog_material(context)
+    return str(getattr(mat, 'BigWorld_Shader_Path', '') or '')
+
+
+def _wot_property_menu_items(op, context):
+    ptype = str(getattr(op, 'prop_type', 'TEXTURE') or 'TEXTURE').upper()
+    shader_path = _wot_current_material_shader(context)
+    key = (ptype, wot_catalog_normalize_shader(shader_path))
+    items = _WOT_PROPERTY_ENUM_CACHE.get(key)
+    if items is None:
+        items = [('__SELECT__', 'Select property...',
+                  'Select a property confirmed in the scan for this exact shader and type')]
+        for name in wot_catalog_property_names(ptype, shader_path):
+            items.append((name, name, 'Observed in game visuals using this shader and type'))
+        # Keep callback strings alive: Blender's EnumProperty stores string pointers.
+        _WOT_PROPERTY_ENUM_CACHE[key] = items
+    return items
+
+
+def _wot_property_type_changed(op, context):
+    try:
+        op.property_choice = '__SELECT__'
+    except Exception:
+        pass
+
+
+class WOT_OT_SelectMaterialShader(bpy.types.Operator):
+    bl_idname = 'material.wot_select_shader_from_list'
+    bl_label = 'Choose WoT FX Shader'
+    bl_description = 'Select a known WoT shader without typing the resource path'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    shader_choice: bpy.props.EnumProperty(name='Shader', items=_wot_shader_menu_items)
+
+    @classmethod
+    def poll(cls, context):
+        return _context_wot_material(context) is not None
+
+    def execute(self, context):
+        mat = _context_wot_material(context)
+        if mat is None:
+            return {'CANCELLED'}
+        mat.BigWorld_Shader_Path = self.shader_choice
+        return {'FINISHED'}
+
+
+class WOT_OT_AddBigWorldMaterialProperty(bpy.types.Operator):
+    bl_idname = "material.wot_add_bigworld_property"
+    bl_label = "Add WoT Material Property"
+    bl_description = "Add a typed WoT visual property and its matching Shader Editor parameter node(s)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    prop_type: bpy.props.EnumProperty(name="Type", items=WOT_MATERIAL_PROP_TYPES,
+                                      default='TEXTURE', update=_wot_property_type_changed)
+    selection_mode: bpy.props.EnumProperty(
+        name='Property Input',
+        items=(('LIST', 'From Game List', 'Select a property found in .visual resources'),
+               ('MANUAL', 'Manual', 'Type any custom/new property name')),
+        default='LIST',
+    )
+    property_choice: bpy.props.EnumProperty(
+        name='Property', items=_wot_property_menu_items,
+    )
+    prop_name: bpy.props.StringProperty(name="Property", default="")
+    string_value: bpy.props.StringProperty(
+        name="Imported Path",
+        description="WoT resource/output directory only. Texture filename comes from the Blender Image name.",
+        default="",
+    )
+    float_value: bpy.props.FloatProperty(name="Value", default=0.0)
+    int_value: bpy.props.IntProperty(name="Value", default=0)
+    bool_value: bpy.props.BoolProperty(name="Value", default=False)
+    vector_value: bpy.props.FloatVectorProperty(name="Value", size=4, default=(0.0, 0.0, 0.0, 0.0))
+
+    @classmethod
+    def poll(cls, context):
+        mat = _wot_property_dialog_material(context)
+        obj = getattr(context, 'active_object', None)
+        space = getattr(context, 'space_data', None)
+        shader_editor = getattr(space, 'tree_type', '') == 'ShaderNodeTree'
+        return bool(mat and (shader_editor or obj is None or _is_wot_model_mesh_object(obj)))
+
+    def invoke(self, context, event):
+        # Never keep a previously selected enum item when changing materials.
+        self.property_choice = '__SELECT__'
+        return context.window_manager.invoke_props_dialog(self, width=520)
+
+    def draw(self, context):
+        layout = self.layout
+        shader_path = _wot_current_material_shader(context)
+        shader_name = shader_path.replace('\\', '/').rsplit('/', 1)[-1] if shader_path else '(none)'
+        shader_box = layout.box()
+        shader_box.label(text='Current FX Shader: ' + shader_name, icon='MATERIAL')
+        # Shader itself is edited on the Material Properties panel, not by this operator.
+        layout.prop(self, 'prop_type')
+        layout.prop(self, 'selection_mode', expand=True)
+        if self.selection_mode == 'LIST':
+            matches = wot_catalog_property_names(self.prop_type, shader_path)
+            if matches:
+                layout.prop(self, 'property_choice', text='Property')
+                layout.label(text='%d properties observed for this Shader + Type' % len(matches), icon='INFO')
+            else:
+                layout.label(text='No catalog properties for this Shader + Type.', icon='INFO')
+                layout.label(text='Switch to Manual to enter a new/unsupported property.')
+        else:
+            layout.prop(self, 'prop_name', text='Property')
+            layout.label(text='Manual entries are not validated against the game shader.', icon='INFO')
+        if self.prop_type == 'TEXTURE':
+            from .wot_vfs.path_picker import draw_operator_path
+            draw_operator_path(layout, self, 'string_value', kind='TEXTURE', directory=False, purpose='RESOURCE', text='Imported Path / DDS')
+            layout.label(text="Folder: output directory. DDS: loads Image + original DDS export format.", icon='INFO')
+        elif self.prop_type == 'VECTOR4':
+            layout.prop(self, "vector_value")
+        elif self.prop_type == 'BOOL':
+            layout.prop(self, "bool_value")
+        elif self.prop_type == 'INT':
+            layout.prop(self, "int_value")
+        else:
+            layout.prop(self, "float_value")
+
+    def execute(self, context):
+        mat = _wot_property_dialog_material(context)
+        if mat is None:
+            return {'CANCELLED'}
+        name = (self.property_choice if self.selection_mode == 'LIST' else self.prop_name).strip()
+        if not name or name == '__SELECT__':
+            self.report({'ERROR'}, 'Choose a property or switch to Manual')
+            return {'CANCELLED'}
+        if self.selection_mode == 'LIST':
+            shader_path = str(getattr(mat, 'BigWorld_Shader_Path', '') or '')
+            # Re-check when applying: a shader or type may have changed while
+            # Blender's add-property popup was open.
+            if name not in wot_catalog_property_names(self.prop_type, shader_path):
+                self.report({'ERROR'}, 'Property not observed for current FX shader and type')
+                return {'CANCELLED'}
+        if wot_find_property_nodes(mat, name, self.prop_type):
+            self.report({'WARNING'}, f"{name} already exists in the {self.prop_type} parameter frame")
+            return {'CANCELLED'}
+        from .wot_vfs.material_texture import resource_location, assign_texture
+        texture_dir = (resource_location(self.string_value, context)[0]
+                       if self.prop_type == 'TEXTURE' else self.string_value)
+        item = wot_add_property_nodes(
+            mat, self.prop_type, name,
+            imported_path=texture_dir,
+            bool_value=self.bool_value,
+            int_value=self.int_value,
+            float_value=self.float_value,
+            vector_value=self.vector_value,
+        )
+        if item is None:
+            self.report({'ERROR'}, "Could not create WoT material property")
+            return {'CANCELLED'}
+        wot_sync_material_schema(mat, cleanup_orphans=False)
+        if self.prop_type == 'TEXTURE' and str(self.string_value or '').lower().endswith('.dds'):
+            try:
+                assign_texture(mat, name, self.string_value, context)
+            except Exception as exc:
+                self.report({'WARNING'}, 'Could not load DDS: %s' % exc)
+        _refresh_wot_material_socket_msgbus(mat)
+        return {'FINISHED'}
+
+
+class WOT_OT_RemoveBigWorldMaterialProperty(bpy.types.Operator):
+    bl_idname = "material.wot_remove_bigworld_property"
+    bl_label = "Remove WoT Material Property"
+    bl_description = "Remove the WoT property and its matching Shader Editor node(s)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    prop_name: bpy.props.StringProperty(options={'HIDDEN'})
+    prop_type: bpy.props.StringProperty(options={'HIDDEN'})
+    prop_key: bpy.props.StringProperty(options={'HIDDEN'})  # legacy operator compatibility
+
+    @classmethod
+    def poll(cls, context):
+        return bool(_context_wot_material(context))
+
+    def execute(self, context):
+        mat = _context_wot_material(context)
+        if mat is None:
+            return {'CANCELLED'}
+        name = self.prop_name.strip()
+        typ = self.prop_type.strip().upper()
+        if not name and self.prop_key:
+            legacy = self.prop_key
+            for prefix, ptype in (("bw_tex_", "TEXTURE"), ("bw_vector4_", "VECTOR4"), ("bw_vector_", "VECTOR4"), ("bw_bool_", "BOOL"), ("bw_int_", "INT"), ("bw_float_", "FLOAT")):
+                if legacy.startswith(prefix):
+                    name = legacy[len(prefix):]
+                    typ = ptype
+                    break
+        if name:
+            wot_remove_property_nodes(mat, name, typ or None)
+        return {'FINISHED'}
+
+
+
+_WOT_DDS_FORMAT_VALUES = (
+    'BC1_UNORM', 'BC1_UNORM_SRGB',
+    'BC2_UNORM', 'BC2_UNORM_SRGB',
+    'BC3_UNORM', 'BC3_UNORM_SRGB',
+    'BC4_UNORM', 'BC4_SNORM',
+    'BC5_UNORM', 'BC5_SNORM',
+    'BC7_UNORM', 'BC7_UNORM_SRGB',
+    'R8_UNORM',
+    'R8G8B8A8_UNORM', 'R8G8B8A8_UNORM_SRGB',
+    'R16_FLOAT', 'R32_FLOAT',
+    'R16G16B16A16_UNORM', 'R16G16B16A16_FLOAT',
+    'R32G32B32A32_FLOAT',
+    'B8G8R8A8_UNORM', 'B8G8R8A8_UNORM_SRGB', 'B8G8R8X8_UNORM',
+    'A8_UNORM',
+)
+_WOT_DDS_ENUM_CACHE = {}
+
+
+def _wot_recommended_dds_format(item, node=None):
+    """UI recommendation only; exporter fallback remains unchanged."""
+    if item is not None:
+        original = str(getattr(item, 'dds_auto_format', '') or '').strip()
+        if original:
+            return original
+        current = str(getattr(item, 'dds_format', '') or '').strip()
+        if current:
+            return current
+    image = getattr(node, 'image', None) if node is not None else None
+    name = str(getattr(image, 'name', '') or '').lower()
+    # Match the exporter's long-standing fallback exactly.
+    return 'BC7_UNORM' if '_anm' in name else 'BC1_UNORM'
+
+
+def _wot_dds_format_items(self, context):
+    mat = _context_wot_material(context)
+    item = wot_find_material_item(mat, self.prop_name, 'TEXTURE') if mat else None
+    node = wot_texture_node(mat, self.prop_name) if mat else None
+    recommended = _wot_recommended_dds_format(item, node)
+    current = str(getattr(item, 'dds_format', '') or '').strip() if item is not None else ''
+    effective = current or recommended
+
+    values = list(_WOT_DDS_FORMAT_VALUES)
+    for value in (recommended, effective):
+        if value and value not in values:
+            values.insert(0, value)
+
+    cache_key = (recommended, effective, tuple(values))
+    cached = _WOT_DDS_ENUM_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    items = []
+    for index, value in enumerate(values):
+        marks = ''
+        if value == recommended:
+            marks += '★ '
+        if value == effective:
+            marks += '✓ '
+        label = marks + value
+        desc = 'Recommended/original format' if value == recommended else 'DDS export format'
+        items.append((value, label, desc, index))
+    _WOT_DDS_ENUM_CACHE[cache_key] = items
+    return items
+
+
+class WOT_OT_SetTextureDDSFormat(bpy.types.Operator):
+    bl_idname = 'material.wot_set_texture_dds_format'
+    bl_label = 'Set DDS Export Format'
+    bl_description = 'Choose the DDS format used by texconv for this texture'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    prop_name: bpy.props.StringProperty(options={'HIDDEN'})
+    dds_format: bpy.props.EnumProperty(name='DDS Format', items=_wot_dds_format_items)
+
+    @classmethod
+    def poll(cls, context):
+        return bool(_context_wot_material(context))
+
+    def execute(self, context):
+        mat = _context_wot_material(context)
+        item = wot_find_material_item(mat, self.prop_name, 'TEXTURE') if mat else None
+        if item is None:
+            return {'CANCELLED'}
+        node = wot_texture_node(mat, self.prop_name)
+        if not str(getattr(item, 'dds_auto_format', '') or '').strip():
+            item.dds_auto_format = _wot_recommended_dds_format(item, node)
+        item.dds_format = str(self.dds_format or '')
+        return {'FINISHED'}
+
+
+class WOT_OT_SelectTextureImportedPath(bpy.types.Operator):
+    bl_idname = "material.wot_select_texture_imported_path"
+    bl_label = "Select Texture Export Folder"
+    bl_description = "Select an export directory or DDS; DDS also loads the node Image and source format"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filepath: bpy.props.StringProperty(name="Path", subtype='FILE_PATH')
+    prop_name: bpy.props.StringProperty(options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        return bool(_context_wot_material(context))
+
+    def invoke(self, context, event):
+        mat = _context_wot_material(context)
+        item = wot_find_material_item(mat, self.prop_name, 'TEXTURE') if mat else None
+        base = str(item.imported_path if item is not None else '')
+        if base and (os.path.isabs(base) or re.match(r'^[A-Za-z]:[\\/]', base)):
+            folder = bpy.path.abspath(base)
+        else:
+            folder = bpy.path.abspath('//')
+        self.filepath = os.path.join(folder, 'SET FROM BLENDER')
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        mat = _context_wot_material(context)
+        item = wot_find_material_item(mat, self.prop_name, 'TEXTURE') if mat else None
+        if item is None:
+            return {'CANCELLED'}
+        from .wot_vfs import import_session
+        from .wot_vfs.material_texture import assign_texture
+        selected = bpy.path.abspath(self.filepath)
+        try:
+            staged = import_session.stage_for_path(selected)
+            virtual = import_session.virtual_folder_picker_path(selected)
+            if staged is not None and staged[1] and staged[1].lower().endswith('.dds'):
+                assign_texture(mat, self.prop_name, staged[1], context)
+            elif os.path.isfile(selected) and selected.lower().endswith('.dds'):
+                assign_texture(mat, self.prop_name, selected, context)
+            elif virtual is not None:
+                item.imported_path = virtual
+            else:
+                folder = selected if os.path.isdir(selected) else os.path.dirname(selected)
+                item.imported_path = wot_resource_dir_from_selected_directory(folder)
+        except Exception as exc:
+            self.report({'ERROR'}, 'Texture selection failed: %s' % exc)
+            return {'CANCELLED'}
+        finally:
+            import_session.cleanup_folder_pickers()
+            # This picker is not an ImportHelper (which has automatic stage
+            # completion hooks), so consume its staged DDS immediately.
+            if staged is not None:
+                import_session.discard_stage(selected)
+        return {'FINISHED'}
+
+    def cancel(self, context):
+        if wot_vfs is not None:
+            wot_vfs.import_session.cleanup_folder_pickers()
+            wot_vfs.import_session.discard_other_stages(None)
+
+
 # --- MATERIAL PANEL ---
 class BigWorld_Material_Panel(bpy.types.Panel):
-    bl_label = "BigWorld Material"
+    bl_label = "WoT Model Material"
     bl_idname = "MATERIAL_PT_bigworld_material"
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
-    bl_options = {"DEFAULT_CLOSED"}
     bl_context = "material"
 
+    @classmethod
+    def poll(cls, context):
+        return _is_wot_model_mesh_object(context.active_object)
+
     def draw(self, context):
-        mat = context.material
-        if not mat: return
+        obj = context.active_object
         layout = self.layout
-        layout.prop(mat, "BigWorld_Shader_Path")
-        layout.separator()
+        if obj is None:
+            return
+
+        if "bw_renderSet_tawso" not in obj:
+            obj["bw_renderSet_tawso"] = True
+        model_box = layout.box()
+        model_box.label(text="RenderSet", icon='MESH_DATA')
+        model_box.prop(obj, '["bw_renderSet_tawso"]', text="Treat As World Space Object")
+
+        try:
+            _slot_ptr = int(obj.as_pointer())
+        except Exception:
+            _slot_ptr = 0
+        if _slot_ptr and _slot_ptr not in _WOT_MATERIAL_SLOT_STATE:
+            _remember_wot_material_slot_state(obj)
+        mat = context.material or obj.active_material
+        if mat is None:
+            layout.operator(WOT_OT_AddBigWorldMaterial.bl_idname, text="Add WoT Material", icon='ADD')
+            layout.label(text="This panel is used instead of material Custom Properties.", icon='INFO')
+            return
+
+        _ensure_wot_material_defaults(mat)
+        # Normal panel redraws must stay cheap.  Live Shader Editor changes are
+        # synchronized by the depsgraph event handler below; only bootstrap an
+        # old/uninitialized material here once.
+        if not bool(getattr(mat, 'wot_material_initialized', False)):
+            try:
+                wot_sync_material_schema(mat, cleanup_orphans=False)
+                _refresh_wot_material_socket_msgbus(mat)
+                mat.wot_material_initialized = True
+            except Exception:
+                pass
+
+        shader = layout.box()
+        shader.label(text="BigWorld Material", icon='MATERIAL')
+        shader.prop(mat, 'wot_shader_ui_mode', expand=True)
+        if mat.wot_shader_ui_mode == 'LIST':
+            shader_row = shader.row(align=True)
+            shader_row.label(text='fx: ' + os.path.basename(str(mat.BigWorld_Shader_Path or '')))
+            shader_row.operator_menu_enum(WOT_OT_SelectMaterialShader.bl_idname, 'shader_choice',
+                                          text='Select Shader', icon='DOWNARROW_HLT')
+            shader.label(text=str(mat.BigWorld_Shader_Path or ''), icon='FILE')
+        else:
+            shader_path_row = shader.row(align=True)
+            shader_path_row.prop(mat, "BigWorld_Shader_Path", text="fx")
+            if wot_vfs is not None:
+                pick = shader_path_row.operator('wot_vfs.pick_path', text='', icon='FILE_FOLDER')
+                pick.owner_type = 'MATERIAL'
+                pick.owner_name = mat.name
+                pick.property_name = 'BigWorld_Shader_Path'
+                pick.filter_kind = 'SHADER' 
+
+        props_box = layout.box()
+        head = props_box.row(align=True)
+        head.label(text="Visual Properties", icon='PROPERTIES')
+        head.operator(WOT_OT_AddBigWorldMaterialProperty.bl_idname, text="", icon='ADD')
+
+        items = list(getattr(mat, 'wot_visual_properties', ()))
+        order = {'TEXTURE': 0, 'BOOL': 1, 'VECTOR4': 2, 'FLOAT': 3, 'INT': 4}
+        items.sort(key=lambda item: (order.get(item.prop_type, 99), item.property_name.lower()))
+
+        if not items:
+            props_box.label(text="No WoT visual properties in the Shader Editor frames.", icon='INFO')
+
+        last_type = None
+        for item in items:
+            if item.prop_type != last_type:
+                labels = {'TEXTURE': 'Textures', 'BOOL': 'Booleans', 'VECTOR4': 'Vector4', 'FLOAT': 'Floats', 'INT': 'Integers'}
+                props_box.label(text=labels.get(item.prop_type, item.prop_type), icon='NODETREE')
+                last_type = item.prop_type
+
+            if item.prop_type == 'TEXTURE':
+                box = props_box.box()
+                title = box.row(align=True)
+                title.label(text=item.property_name, icon='TEXTURE')
+                op = title.operator(WOT_OT_RemoveBigWorldMaterialProperty.bl_idname, text="", icon='X')
+                op.prop_name = item.property_name; op.prop_type = item.prop_type
+                node = wot_texture_node(mat, item.property_name)
+                if node is not None:
+                    try:
+                        box.prop(node, 'image', text='Blender Texture')
+                    except Exception:
+                        pass
+                export_name = wot_image_name_to_dds(getattr(node, 'image', None) if node is not None else None)
+                box.label(text="DDS Name: " + (export_name or "SET FROM BLENDER"), icon='IMAGE_DATA')
+                recommended_fmt = _wot_recommended_dds_format(item, node)
+                current_fmt = str(getattr(item, 'dds_format', '') or '').strip() or recommended_fmt
+                fmt_row = box.row(align=True)
+                fmt_op = fmt_row.operator_menu_enum(
+                    WOT_OT_SetTextureDDSFormat.bl_idname,
+                    'dds_format',
+                    text='Export Format: ' + current_fmt + (' ★' if current_fmt == recommended_fmt else ''),
+                    icon='DOWNARROW_HLT',
+                )
+                fmt_op.prop_name = item.property_name
+                path_row = box.row(align=True)
+                path_row.prop(item, 'imported_path', text='Imported Path')
+                op = path_row.operator(WOT_OT_SelectTextureImportedPath.bl_idname, text="", icon='FILE_FOLDER')
+                op.prop_name = item.property_name
+            else:
+                row = props_box.row(align=True)
+                if item.prop_type == 'BOOL':
+                    row.prop(item, 'bool_value', text=item.property_name)
+                elif item.prop_type == 'INT':
+                    row.prop(item, 'int_value', text=item.property_name)
+                elif item.prop_type == 'FLOAT':
+                    row.prop(item, 'float_value', text=item.property_name)
+                elif item.prop_type == 'VECTOR4':
+                    row.prop(item, 'vector_value', text=item.property_name)
+                op = row.operator(WOT_OT_RemoveBigWorldMaterialProperty.bl_idname, text="", icon='X')
+                op.prop_name = item.property_name; op.prop_type = item.prop_type
+
         if mat.use_nodes:
-            box = layout.box()
-            box.label(text="VFX Animation Tools:", icon='PARTICLES')
-            box.operator(MATERIAL_OT_read_uv_bounds.bl_idname, icon='UV')
-        layout.separator()
-        if 'visual_property_descr_dict' in globals():
-            for key, items in groupby(visual_property_descr_dict.items(), key=lambda it: it[1].type):
-                layout.label(text=f"{key}:")
-                for prop_name, _ in items: layout.prop(mat, f"BigWorld_{prop_name}")
-                layout.separator()
-        layout.prop(mat, "BigWorld_groupOrigin")
+            tools = layout.box()
+            tools.label(text="Material / UV Tools", icon='NODETREE')
+            tools.operator(MATERIAL_OT_read_uv_bounds.bl_idname, icon='UV')
 
 
 # --- OPERATORS ---
@@ -855,60 +2140,6 @@ class Import_From_CtreeFile(bpy.types.Operator, ImportHelper):
         ctree_load(bpy.context.view_layer.active_layer_collection.collection, Path(self.filepath))
         return {"FINISHED"}
 
-class Import_From_EffFile(bpy.types.Operator, ImportHelper):
-    bl_idname = "import_model.bweff"
-    bl_label = "Import Effect (Legacy)"
-    bl_options = {"UNDO"}
-    filename_ext = ".eff;.effbin"
-    filter_glob: bpy.props.StringProperty(default="*.eff;*.effbin", options={"HIDDEN"})
-    def execute(self, context):
-        try: import_bw_effect_pipeline(str(self.filepath))
-        except Exception as e: return {"CANCELLED"}
-        return {"FINISHED"}
-
-class Import_From_VfxFile(bpy.types.Operator, ImportHelper):
-    bl_idname = "import_model.bw_vfx_new"
-    bl_label = "Import VFX"
-    bl_options = {"UNDO"}
-    filename_ext = ".vfx;.vfxbin"
-    filter_glob: bpy.props.StringProperty(default="*.vfx;*.vfxbin", options={"HIDDEN"})
-    
-    def execute(self, context):
-        filepath_str = str(self.filepath)
-        
-        try: 
-            if filepath_str.endswith(".vfxbin"):
-                from . import core_vfx_unpacker
-                out_xml = filepath_str.replace(".vfxbin", ".vfx")
-                core_vfx_unpacker.unpack_single_vfxbin(filepath_str, out_xml)
-                self.report({'INFO'}, "VFXBIN başarıyla XML'e çevrildi, sahneye yükleniyor...")
-                load_vfx_pipeline(out_xml)
-            else:
-                load_vfx_pipeline(filepath_str)
-        except Exception as e: 
-            import traceback
-            traceback.print_exc() 
-            self.report({'ERROR'}, f"VFX Import Hatası: {e}") 
-            return {"CANCELLED"}
-        return {"FINISHED"}
-
-class Import_From_AnimFile(bpy.types.Operator, ImportHelper):
-    bl_idname = "import_model.bwanim"
-    bl_label = "Import Animation"
-    bl_options = {"UNDO"}
-    filename_ext = ""
-    filter_glob: bpy.props.StringProperty(
-        default="*.anim*", 
-        options={"HIDDEN"}
-    )
-    
-    def execute(self, context):
-        try:
-            load_bw_animation(str(self.filepath))
-        except Exception as e:
-            self.report({'ERROR'}, f"Animasyon Import Hatasi: {e}")
-            return {"CANCELLED"}
-        return {"FINISHED"}
 
 class Import_From_ModelFile(bpy.types.Operator, ImportHelper):
     bl_idname = "import_model.bwmodel"
@@ -922,8 +2153,22 @@ class Import_From_ModelFile(bpy.types.Operator, ImportHelper):
     def execute(self, context):
         try:
             col = bpy.context.view_layer.active_layer_collection.collection
+            before = set(bpy.data.objects.keys())
             if self.import_textures: load_bw_primitive_textured(col, Path(self.filepath), self.import_empty, finder=_global_finder, context={'last_pkg': None})
             else: load_bw_primitive_from_file(col, Path(self.filepath), self.import_empty)
+
+            # Preserve where a directly imported model came from. Standalone
+            # animation export can then infer the embedded model reference from
+            # the selected armature without changing the model export pipeline.
+            try:
+                from .animation_io.metadata import model_resource_path_from_filesystem, mark_armature_model_source
+                logical, _origin = model_resource_path_from_filesystem(self.filepath)
+                for name in set(bpy.data.objects.keys()) - before:
+                    obj = bpy.data.objects.get(name)
+                    if obj is not None and obj.type == 'ARMATURE':
+                        mark_armature_model_source(obj, source_path=self.filepath, resource_path=logical)
+            except Exception:
+                pass
         except Exception: return {"CANCELLED"}
         return {"FINISHED"}
 
@@ -944,7 +2189,19 @@ class NODE_OT_add_wot_vfx_node(bpy.types.Operator):
 def menu_func_add_wot_node(self, context):
     layout = self.layout
     layout.separator()
+    try:
+        if getattr(context.space_data, 'tree_type', '') == 'ShaderNodeTree' and _context_wot_material(context) is not None:
+            layout.menu("NODE_MT_wot_material_submenu", icon='MATERIAL')
+    except Exception:
+        pass
     layout.menu("NODE_MT_wot_vfx_submenu", icon='PARTICLES')
+
+class NODE_MT_wot_material_submenu(bpy.types.Menu):
+    bl_label = "WoT Material"
+    bl_idname = "NODE_MT_wot_material_submenu"
+    def draw(self, context):
+        layout = self.layout
+        layout.operator(WOT_OT_AddBigWorldMaterialProperty.bl_idname, text="Add WoT Material Property...", icon='ADD')
 
 class NODE_MT_wot_vfx_submenu(bpy.types.Menu):
     bl_label = "WoT VFX Tools"
@@ -1019,182 +2276,6 @@ class MATERIAL_OT_read_uv_bounds(bpy.types.Operator):
 
         return {'FINISHED'}
 
-VFX_EXPORT_FORMATS = [
-    ("VFX", "XML Source (.vfx)", "İnsan okunabilir XML formatında dışa aktar"),
-    ("VFXBIN", "Compiled Binary (.vfxbin)", "Derlenmiş binary formatı (Şu an işlevsiz)"),
-    ("MEMORY", "WriteGameMemory", "Doğrudan oyun belleğine yaz (Şu an işlevsiz)")
-]
-
-class EXPORT_OT_scan_wot_memory(bpy.types.Operator):
-    """Seçilen .vfxbin dosyasını World of Tanks belleğinde arar"""
-    bl_idname = "export_model.scan_wot_memory"
-    bl_label = "Bellekte Tara ve Bul"
-    bl_options = {'REGISTER'}
-
-    def execute(self, context):
-        scn = context.scene
-        prefs = context.preferences.addons[__package__].preferences
-        target_file = prefs.wot_mem_target_file
-        
-        if not target_file or not os.path.exists(target_file):
-            self.report({'ERROR'}, "Lütfen eklenti ayarlarından (Preferences) hedef bir .vfxbin dosyası seçin!")
-            return {'CANCELLED'}
-
-        try:
-            from .export_bw_memory import scan_vfxbin_in_memory
-            
-            address, pid, max_size = scan_vfxbin_in_memory(target_file)
-            
-            if address and address != 0:
-                # DÜZELTME: Blender'ın 32-bit int sınırını aşmak için adresi STRING'e çeviriyoruz
-                scn["wot_mem_address_str"] = str(address)
-                scn["wot_mem_pid"] = pid
-                scn["wot_mem_max_size"] = max_size
-                
-                self.report({'INFO'}, f"Bulundu! Bellek Adresi: {hex(address)}")
-                return {'FINISHED'}
-            else:
-                self.report({'WARNING'}, "Dosya oyun belleğinde bulunamadı! Efektin oyunda oynatıldığından emin olun.")
-                return {'CANCELLED'}
-        except Exception as e:
-            self.report({'ERROR'}, f"Bellek Tarama Hatası: {str(e)}")
-            return {'CANCELLED'}
-
-
-class Export_VfxFile(bpy.types.Operator, ExportHelper):
-    bl_idname = "export_model.bw_vfx_new"
-    bl_label = "Export VFX"
-    
-    filename_ext = "" 
-    filter_glob: bpy.props.StringProperty(default="*", options={"HIDDEN"})
-    
-    export_format: bpy.props.EnumProperty(
-        name="Export Format",
-        description="VFX çıktı formatını seçin",
-        items=VFX_EXPORT_FORMATS,
-        default="VFX"
-    )
-
-    @classmethod
-    def poll(cls, context):
-        obj = context.active_object
-        if not obj or obj.type != 'EMPTY':
-            return False
-        return obj.name.startswith("Root_") or "hybrid_effect" in obj
-
-    def draw(self, context):
-        layout = self.layout
-        scn = context.scene
-        prefs = context.preferences.addons[__package__].preferences
-        layout.prop(self, "export_format")
-        
-        if self.export_format == "MEMORY":
-            layout.separator()
-            box = layout.box()
-            box.label(text="Canlı Bellek Enjeksiyonu", icon='MEMORY')
-            
-            if not prefs.wot_mem_target_file:
-                box.label(text="Ayarlardan hedef dosya seçin!", icon='ERROR')
-            else:
-                box.label(text=f"Hedef: {os.path.basename(prefs.wot_mem_target_file)}", icon='FILE')
-            
-            row = box.row()
-            row.scale_y = 1.5
-            row.operator(EXPORT_OT_scan_wot_memory.bl_idname, icon='VIEWZOOM')
-            
-            mem_address_str = scn.get("wot_mem_address_str", "0")
-            mem_address = int(mem_address_str) if isinstance(mem_address_str, str) else 0
-            
-            if mem_address != 0:
-                mem_pid = scn.get("wot_mem_pid", 0)
-                mem_max_size = scn.get("wot_mem_max_size", 0)
-                
-                box.label(text=f"PID: {mem_pid}", icon='CONSOLE')
-                box.label(text=f"Adres: {hex(mem_address)}", icon='BOOKMARKS')
-                box.label(text=f"Max Limit: {mem_max_size} byte", icon='SORTSIZE')
-            else:
-                box.label(text="Durum: Bekleniyor...", icon='INFO')
-
-    def execute(self, context):
-        root_obj = context.active_object
-        export_dir = os.path.dirname(self.filepath)
-        filename_base = os.path.splitext(os.path.basename(self.filepath))[0]
-        scn = context.scene
-        prefs = context.preferences.addons[__package__].preferences
-        
-        if self.export_format == "MEMORY":
-            mem_address_str = scn.get("wot_mem_address_str", "0")
-            mem_address = int(mem_address_str) if isinstance(mem_address_str, str) else 0
-            
-            if mem_address == 0:
-                self.report({'ERROR'}, "Önce bellekte tarama yapıp hedef adresi bulmalısınız!")
-                return {'CANCELLED'}
-                
-            mem_pid = scn.get("wot_mem_pid", 0)
-            mem_max_size = scn.get("wot_mem_max_size", 0)
-            mem_target_file = prefs.wot_mem_target_file
-                
-            from .export_bw_memory import export_memory_pipeline
-            filepath = os.path.join(export_dir, filename_base + ".vfxbin")
-            
-            try:
-                export_memory_pipeline(context, root_obj, filepath, mem_pid, mem_address, mem_max_size, mem_target_file)
-                self.report({'INFO'}, f"Oyun Belleğine Başarıyla Enjekte Edildi!")
-                return {"FINISHED"}
-            except Exception as e:
-                import traceback
-                traceback.print_exc()
-                self.report({'ERROR'}, f"Memory Injection Hatası: {str(e)}")
-                return {"CANCELLED"}
-                
-        elif self.export_format == "VFXBIN":
-            filepath = os.path.join(export_dir, filename_base + ".vfxbin")
-            
-            if prefs.wot_use_jit_compiler:
-                from .export_bw_vfxbin import export_vfxbin_pipeline
-                try:
-                    export_vfxbin_pipeline(context, root_obj, filepath)
-                    self.report({'INFO'}, f"VFXBIN (WG JIT) Başarıyla Derlendi: {filename_base}.vfxbin")
-                    return {"FINISHED"}
-                except Exception as e:
-                    import traceback
-                    traceback.print_exc()
-                    self.report({'ERROR'}, f"JIT Export Hatası: {str(e)}")
-                    return {"CANCELLED"}
-            else:
-                from . import core_vfx_packer
-                from .export_bw_vfx import export_vfx_pipeline
-                
-                temp_xml_path = os.path.join(export_dir, filename_base + "_temp.vfx")
-                try:
-                    export_vfx_pipeline(root_obj, temp_xml_path)
-                    core_vfx_packer.pack_vfx_to_vfxbin(temp_xml_path, filepath)
-                    
-                    if os.path.exists(temp_xml_path):
-                        os.remove(temp_xml_path)
-                        
-                    self.report({'INFO'}, f"VFXBIN (Dahili Packer) Başarıyla Derlendi: {filename_base}.vfxbin")
-                    return {"FINISHED"}
-                except Exception as e:
-                    import traceback
-                    traceback.print_exc()
-                    self.report({'ERROR'}, f"Dahili Packer Hatası: {str(e)}")
-                    return {"CANCELLED"}
-            
-        # Standart VFX XML Export
-        filepath = os.path.join(export_dir, filename_base + ".vfx")
-        try: 
-            from .export_bw_vfx import export_vfx_pipeline
-            export_vfx_pipeline(root_obj, filepath)
-        except Exception as e: 
-            import traceback
-            traceback.print_exc()
-            self.report({'ERROR'}, f"VFX Export Hatası: {str(e)}")
-            return {"CANCELLED"}
-            
-        self.report({'INFO'}, f"VFX Başarıyla Dışa Aktarıldı: {filename_base}.vfx")
-        return {"FINISHED"}
-
 
 # --- EXPORT HELPERS ---
 def get_nodes_by_empty(obj, export_info, bone=None, is_root=True):
@@ -1213,7 +2294,7 @@ def get_nodes_by_empty(obj, export_info, bone=None, is_root=True):
                             get_nodes_by_empty(obj, export_info[node_name]["children"], child_bone, False)
                     else:
                         get_nodes_by_empty(obj, export_info[node_name]["children"], root_bone, False)
-        obj_models = [c for c in obj.children if c.type == 'MESH']
+        obj_models = [c for c in obj.children if c.type == 'MESH' and not c.get('hk_easy_box') and not c.get('wot_havok_editor_node')]
         return obj_models
     
     else:
@@ -1338,7 +2419,10 @@ class Export_ModelFile(bpy.types.Operator, ExportHelper):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return obj and obj.type in {'EMPTY', 'ARMATURE'}
+        if wot_havok is not None:
+            from .havok_io.havok_visual_bundle import linked_armature
+            if linked_armature(obj) is not None:return True
+        return bool(obj and obj.type in {'EMPTY', 'ARMATURE'} and not obj.get('hk_easy_box') and not (wot_havok is not None and wot_havok.is_havok_armature(obj)))
         
     export_template: bpy.props.EnumProperty(
         name="Export Templates",
@@ -1380,9 +2464,24 @@ class Export_ModelFile(bpy.types.Operator, ExportHelper):
             box.prop(self, "exp_manual_tawso")
             if self.exp_manual_tawso: box.prop(self, "exp_tawso")
 
+        if wot_segmented_chassis is not None and context.active_object and context.active_object.get("wot_segmented_chassis", False):
+            try:
+                from .segmented_chassis.exporter import draw_manual_export_sections
+                draw_manual_export_sections(self, context, layout)
+            except Exception as exc:
+                layout.label(text=f"Segmented export UI error: {exc}", icon='ERROR')
+
     def execute(self, context):
         obj = context.active_object
         if not obj: return {'CANCELLED'}
+        if wot_havok is not None:
+            from .havok_io.havok_visual_bundle import linked_armature
+            arm=linked_armature(obj)
+            if arm is not None:
+                from .havok_io.havok_timeline_motion import require_stopped
+                try:require_stopped()
+                except ValueError as exc:self.report({'ERROR'},str(exc));return {'CANCELLED'}
+                obj=arm
             
         export_info = {"nodes": {}}
         export_info["export_models"] = self.export_models
@@ -1409,6 +2508,17 @@ class Export_ModelFile(bpy.types.Operator, ExportHelper):
             export_info["use_manual_tawso"] = self.exp_manual_tawso
             export_info["manual_tawso"] = self.exp_tawso
 
+        if wot_segmented_chassis is not None and obj.get("wot_segmented_chassis", False):
+            try:
+                from .segmented_chassis.exporter import manual_export_segmented_chassis
+                result = manual_export_segmented_chassis(obj, self.filepath, export_info, context)
+                self.report({'INFO'}, f"Segmented chassis export: {result['models']} model(s), {result['tracks']} track(s), XML={result['xml']}")
+                return {"FINISHED"}
+            except Exception as exc:
+                traceback.print_exc()
+                self.report({'ERROR'}, f"Segmented chassis export failed: {exc}")
+                return {'CANCELLED'}
+
         obj_models = get_nodes_by_empty(obj, export_info["nodes"])
         if not len(obj_models): return {'CANCELLED'}
 
@@ -1417,6 +2527,50 @@ class Export_ModelFile(bpy.types.Operator, ExportHelper):
         bw_exporter.export(obj_models, self.filepath, export_info)
 
         return {"FINISHED"}
+
+class Export_DynamicVisual(bpy.types.Operator, ExportHelper):
+    """One destination and one name. The native module determines the HKT name."""
+    bl_idname = 'export_model.bw_dynamic_visual'
+    bl_label = 'Export Dynamic Visual'
+    filename_ext = '.havok'
+    filter_glob: bpy.props.StringProperty(default='*.havok', options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        if wot_havok is None:return False
+        from .havok_io.havok_visual_bundle import linked_armature
+        return bool(linked_armature(context.active_object) is not None)
+
+    def invoke(self, context, event):
+        from .havok_io.havok_visual_bundle import linked_armature
+        arm=linked_armature(context.active_object)
+        if arm is None:return {'CANCELLED'}
+        if not self.filepath:
+            name=str(arm.get('bw_export_filename','') or arm.get('bw_model_source_path','') or arm.name)
+            name=name.replace(chr(92),'/').split('/')[-1]
+            name=re.sub(r'\.(model|visual_processed|primitives_processed|havok)$','',name,flags=re.I)
+            name=re.sub(r'[^A-Za-z0-9_.-]','_',name).strip('._') or 'model'
+            self.filepath=name+'.havok'
+        return ExportHelper.invoke(self,context,event)
+
+    def draw(self, context):
+        pass  # Standard file browser: destination folder and Havok filename only.
+
+    def execute(self, context):
+        from .havok_io import havok_visual_bundle as bundle
+        try:
+            arm=bundle.linked_armature(context.active_object)
+            if arm is None:raise ValueError('Select a visual model with linked Havok')
+            if arm.get('wot_segmented_chassis',False):raise ValueError('Dynamic Visual export does not support segmented chassis')
+            info=dict(nodes={},root_matrix=arm.matrix_world.copy(),original_filename=arm.get('bw_export_filename',''),export_vcolors=True,use_manual_shader=False)
+            meshes=get_nodes_by_empty(arm,info['nodes'])
+            paths=bundle.export_dynamic_visual(context,arm,meshes,bpy.path.abspath(self.filepath),info)
+            warnings=info.get('wot_hkt_warnings',[])
+            if warnings:self.report({'WARNING'},'Dynamic Visual exported; %d binding warning(s). See system console.'%len(warnings))
+            else:self.report({'INFO'},'Exported Dynamic Visual (%d files)'%len(paths))
+            return {'FINISHED'}
+        except Exception as exc:
+            traceback.print_exc();self.report({'ERROR'},str(exc)[:250]);return {'CANCELLED'}
 
 class Export_WoT_Tank_Quick(bpy.types.Operator):
     bl_idname = "export_model.wot_tank_quick"
@@ -1427,7 +2581,9 @@ class Export_WoT_Tank_Quick(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return obj and obj.type == 'EMPTY' and "bw_export_base_path" in obj
+        return bool((obj and obj.type == 'EMPTY' and "bw_export_base_path" in obj and
+                not (obj.get('wot_havok_tank_root') and obj.get('wot_havok_simple_import')))
+                or (wot_havok is not None and wot_havok.is_editable_havok_armature(wot_havok.export_owner(obj))))
         
     def invoke(self, context, event):
         if self.show_dialog: return context.window_manager.invoke_props_dialog(self, width=400)
@@ -1438,6 +2594,17 @@ class Export_WoT_Tank_Quick(bpy.types.Operator):
         scn = context.scene
         
         layout.label(text="Auto-Export Settings", icon='EXPORT')
+        active=context.active_object
+        hk_owner=(wot_havok.export_owner(active) if wot_havok is not None else None)
+        if active is not None and (active.get('wot_havok_tank_root') or hk_owner is not None):
+            mode=(hk_owner or active).get('wot_havok_import_mode','PRO')
+            layout.label(text='Export collision_client Havok to res_mods')
+            if mode in ('NORMAL','PRO'):
+                layout.label(text='Pro: Native Havok editor', icon='OUTLINER_OB_MESH')
+            else:
+                layout.label(text='Simple preview cannot export', icon='ERROR')
+            layout.label(text='Original game files are never overwritten', icon='INFO')
+            return
         layout.prop(scn, "wot_export_with_lods")
         
         if scn.wot_export_with_lods:
@@ -1464,7 +2631,28 @@ class Export_WoT_Tank_Quick(bpy.types.Operator):
     def execute(self, context):
         scn = context.scene
         target_tank = context.active_object
-        
+        if wot_havok is not None and wot_havok.is_editable_havok_armature(wot_havok.export_owner(target_tank)):
+            try:
+                wot_havok.export_armature(context, wot_havok.export_owner(target_tank))
+                self.report({'INFO'}, 'Havok armature exported to res_mods')
+                return {'FINISHED'}
+            except Exception as exc:
+                traceback.print_exc()
+                self.report({'ERROR'}, str(exc)[:230])
+                return {'CANCELLED'}
+        if target_tank is not None and target_tank.get('wot_havok_tank_root'):
+            if wot_havok is None:
+                self.report({'ERROR'}, 'Havok integration unavailable')
+                return {'CANCELLED'}
+            try:
+                result = wot_havok.quick_export_tank(context, target_tank)
+                self.report({'INFO'}, 'Exported %d Havok files to res_mods' % len(result))
+                return {'FINISHED'}
+            except Exception as exc:
+                traceback.print_exc()
+                self.report({'ERROR'}, str(exc)[:230])
+                return {'CANCELLED'}
+
         if not target_tank or "bw_export_base_path" not in target_tank:
             self.report({'ERROR'}, "Selected object is not a valid Tank Root!")
             return {'CANCELLED'}
@@ -1525,7 +2713,11 @@ class Export_WoT_Tank_Quick(bpy.types.Operator):
             bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)
             
             part_nodes = {}
-            meshes = get_nodes_by_empty(child, part_nodes) 
+            if wot_segmented_chassis is not None and child.get("wot_segmented_chassis", False):
+                from .segmented_chassis.exporter import chassis_model_meshes_and_nodes
+                meshes, part_nodes = chassis_model_meshes_and_nodes(child)
+            else:
+                meshes = get_nodes_by_empty(child, part_nodes) 
             
             if meshes:
                 filename = child["bw_export_filename"]
@@ -1537,6 +2729,15 @@ class Export_WoT_Tank_Quick(bpy.types.Operator):
                 
                 exporter.export(meshes, filepath, export_info)
                 exported_count += 1
+
+        if wot_segmented_chassis is not None:
+            try:
+                from .segmented_chassis.exporter import auto_export_segmented_for_tank
+                seg_result = auto_export_segmented_for_tank(target_tank, res_mods_dir, export_info, context)
+                print(f"[WoT Segmented Chassis] auto export: {seg_result}")
+            except Exception as seg_exc:
+                traceback.print_exc()
+                self.report({'WARNING'}, f"Segmented track resources: {seg_exc}")
                 
         wm.progress_end()
         context.workspace.status_text_set(None)
@@ -1584,23 +2785,487 @@ class VIEW3D_PT_wot_vfx_panel(bpy.types.Panel):
         row = layout.row()
         row.scale_y = 1.2
         row.operator("import_model.dummy_load", text="Import Seçileni", icon='IMPORT') # Şimdilik dummy butonu bağladım
+def _wot_material_is_managed(mat):
+    if mat is None:
+        return False
+    try:
+        if bool(getattr(mat, 'wot_material_initialized', False)):
+            return True
+        if len(getattr(mat, 'wot_visual_properties', ())) > 0:
+            return True
+        tree = getattr(mat, 'node_tree', None)
+        if tree is None:
+            return False
+        nodes = tree.nodes
+        return any(nodes.get(name) is not None for name in (
+            'BW_FRAME_Textures', 'BW_FRAME_Bools', 'BW_FRAME_Vector4',
+            'BW_FRAME_Floats', 'BW_FRAME_Ints',
+        ))
+    except Exception:
+        return False
+
+
+def _touch_wot_material(mat):
+    """Keep only a tiny LRU of materials that were actually edited/observed."""
+    if mat is None:
+        return
+    try:
+        name = str(mat.name_full)
+    except Exception:
+        return
+    _WOT_MATERIAL_RECENT.pop(name, None)
+    _WOT_MATERIAL_RECENT[name] = None
+    while len(_WOT_MATERIAL_RECENT) > _WOT_MATERIAL_RECENT_LIMIT:
+        try:
+            del _WOT_MATERIAL_RECENT[next(iter(_WOT_MATERIAL_RECENT))]
+        except Exception:
+            break
+
+
+def _cache_wot_material_tree(mat):
+    try:
+        tree = getattr(mat, 'node_tree', None)
+        if tree is not None:
+            ptr = int(tree.as_pointer())
+            _WOT_NODETREE_MATERIAL_CACHE[ptr] = str(mat.name_full)
+            # O(1) structural sentinel used by depsgraph: ordinary socket-value
+            # updates do not change node count and therefore do not trigger a
+            # material schema scan.
+            _WOT_NODETREE_NODE_COUNTS[ptr] = len(tree.nodes)
+    except Exception:
+        pass
+
+
+def _material_for_updated_tree(tree):
+    if tree is None:
+        return None
+    try:
+        ptr = int(tree.as_pointer())
+    except Exception:
+        return None
+    cached_name = _WOT_NODETREE_MATERIAL_CACHE.get(ptr)
+    if cached_name:
+        mat = bpy.data.materials.get(cached_name)
+        try:
+            if mat is not None and mat.node_tree == tree:
+                return mat
+        except Exception:
+            pass
+        _WOT_NODETREE_MATERIAL_CACHE.pop(ptr, None)
+    # Do not scan Material datablocks for unrelated compositor/geometry trees.
+    try:
+        tree_nodes = tree.nodes
+        if not any(tree_nodes.get(name) is not None for name in (
+            'BW_FRAME_Textures', 'BW_FRAME_Bools', 'BW_FRAME_Vector4',
+            'BW_FRAME_Floats', 'BW_FRAME_Ints',
+        )):
+            return None
+    except Exception:
+        return None
+    # Cache miss is uncommon (first edit after import/load). Resolve once and
+    # remember it instead of scanning every material on every event.
+    for mat in bpy.data.materials:
+        try:
+            if mat.node_tree == tree and _wot_material_is_managed(mat):
+                _WOT_NODETREE_MATERIAL_CACHE[ptr] = str(mat.name_full)
+                return mat
+        except Exception:
+            continue
+    return None
+
+
+def _wot_material_event_targets(include_recent_fallback=False):
+    """Return only materials that are currently visible/active.
+
+    This deliberately does *not* iterate bpy.data.materials.  It is used by
+    RNA message-bus callbacks and Undo/Redo so those operations stay O(number
+    of open editors), not O(number of materials in the .blend).
+    """
+    result = {}
+
+    def add_mat(mat):
+        if mat is None or not isinstance(mat, bpy.types.Material):
+            return
+        if not _wot_material_is_managed(mat):
+            return
+        try:
+            result[int(mat.as_pointer())] = mat
+        except Exception:
+            result[id(mat)] = mat
+
+    def add_id(value):
+        if isinstance(value, bpy.types.Material):
+            add_mat(value)
+        elif isinstance(value, bpy.types.NodeTree):
+            add_mat(_material_for_updated_tree(value))
+
+    wm = getattr(bpy.context, 'window_manager', None)
+    windows = list(getattr(wm, 'windows', ())) if wm is not None else []
+    for window in windows:
+        # Active object's material covers edits made from Material Properties.
+        try:
+            obj = window.view_layer.objects.active
+            if obj is not None:
+                add_mat(getattr(obj, 'active_material', None))
+        except Exception:
+            pass
+        try:
+            screen = window.screen
+        except Exception:
+            screen = None
+        if screen is None:
+            continue
+        for area in getattr(screen, 'areas', ()):
+            if getattr(area, 'type', '') != 'NODE_EDITOR':
+                continue
+            try:
+                space = area.spaces.active
+            except Exception:
+                continue
+            if getattr(space, 'tree_type', '') != 'ShaderNodeTree':
+                continue
+            for attr in ('id', 'pin'):
+                try:
+                    add_id(getattr(space, attr, None))
+                except Exception:
+                    pass
+            for attr in ('edit_tree', 'node_tree'):
+                try:
+                    add_id(getattr(space, attr, None))
+                except Exception:
+                    pass
+
+    # Context fallback is useful when Blender has not populated window areas yet.
+    try:
+        obj = bpy.context.active_object
+        if obj is not None:
+            add_mat(getattr(obj, 'active_material', None))
+    except Exception:
+        pass
+
+    # Pending materials are already known to have changed; preserve them.
+    for name in tuple(_WOT_MATERIAL_SYNC_PENDING.keys()):
+        add_mat(bpy.data.materials.get(name))
+
+    if not result and include_recent_fallback:
+        # Undo/Redo may transiently have no active editor.  Only use the two most
+        # recently touched materials rather than scanning the whole file.
+        for name in list(_WOT_MATERIAL_RECENT.keys())[-2:]:
+            add_mat(bpy.data.materials.get(name))
+    return tuple(result.values())
+
+
+def _tag_wot_material_ui_redraw():
+    try:
+        wm = bpy.context.window_manager
+        for window in wm.windows:
+            screen = window.screen
+            if screen is None:
+                continue
+            for area in screen.areas:
+                if area.type in {'PROPERTIES', 'NODE_EDITOR'}:
+                    area.tag_redraw()
+    except Exception:
+        pass
+
+
+def _flush_wot_material_sync():
+    global _WOT_MATERIAL_SYNC_TIMER_RUNNING
+    pending = dict(_WOT_MATERIAL_SYNC_PENDING)
+    _WOT_MATERIAL_SYNC_PENDING.clear()
+    _WOT_MATERIAL_SYNC_TIMER_RUNNING = False
+    did_sync = False
+    for mat_name, flags in pending.items():
+        mat = bpy.data.materials.get(mat_name)
+        if mat is None or not _wot_material_is_managed(mat):
+            continue
+        try:
+            cleanup_orphans, after_undo, rebind_msgbus = flags
+        except Exception:
+            try:
+                cleanup_orphans, after_undo = flags
+            except Exception:
+                cleanup_orphans, after_undo = bool(flags), False
+            rebind_msgbus = bool(cleanup_orphans or after_undo)
+        try:
+            wot_sync_material_schema(
+                mat,
+                cleanup_orphans=bool(cleanup_orphans),
+                after_undo=bool(after_undo),
+            )
+            _cache_wot_material_tree(mat)
+            _touch_wot_material(mat)
+            # Rebuilding RNA subscriptions is only needed after a structural
+            # change/context switch/Undo, never for every slider tick.
+            if rebind_msgbus:
+                _refresh_wot_material_socket_msgbus(mat)
+            did_sync = True
+        except Exception:
+            pass
+    if did_sync:
+        _tag_wot_material_ui_redraw()
+    return None
+
+
+def _queue_wot_material_sync(mat, cleanup_orphans=True, after_undo=False, rebind_msgbus=False):
+    global _WOT_MATERIAL_SYNC_TIMER_RUNNING
+    if mat is None or not _wot_material_is_managed(mat):
+        return
+    name = str(mat.name_full)
+    old = _WOT_MATERIAL_SYNC_PENDING.get(name, (False, False, False))
+    try:
+        old_cleanup, old_after_undo, old_rebind = old
+    except Exception:
+        try:
+            old_cleanup, old_after_undo = old
+        except Exception:
+            old_cleanup, old_after_undo = bool(old), False
+        old_rebind = False
+    _WOT_MATERIAL_SYNC_PENDING[name] = (
+        bool(cleanup_orphans or old_cleanup),
+        bool(after_undo or old_after_undo),
+        bool(rebind_msgbus or old_rebind),
+    )
+    _touch_wot_material(mat)
+    if _WOT_MATERIAL_SYNC_TIMER_RUNNING:
+        return
+    _WOT_MATERIAL_SYNC_TIMER_RUNNING = True
+    try:
+        # One-shot/coalescing timer only. There is no periodic material polling.
+        # 20 ms folds slider drags / multi-node edits into one small sync pass.
+        bpy.app.timers.register(_flush_wot_material_sync, first_interval=0.02)
+    except Exception:
+        _WOT_MATERIAL_SYNC_TIMER_RUNNING = False
+
+
+def _queue_visible_wot_materials(cleanup_orphans=True):
+    for mat in _wot_material_event_targets(include_recent_fallback=False):
+        _queue_wot_material_sync(mat, cleanup_orphans=cleanup_orphans)
+
+
+def _wot_material_bound_value_changed(mat_name):
+    """RNA callback bound to one managed WoT material only.
+
+    IMPORTANT: do not subscribe to NodeSocketFloat/Node globally here.  A class-wide
+    subscription fires for practically every shader socket in the UI and can turn
+    the Shader Editor into a redraw/sync storm.
+    """
+    try:
+        mat = bpy.data.materials.get(str(mat_name))
+    except Exception:
+        mat = None
+    if mat is not None and _wot_material_is_managed(mat):
+        _queue_wot_material_sync(mat, cleanup_orphans=False, rebind_msgbus=False)
+
+
+def _wot_material_bound_structure_changed(mat_name):
+    try:
+        mat = bpy.data.materials.get(str(mat_name))
+    except Exception:
+        mat = None
+    if mat is not None and _wot_material_is_managed(mat):
+        _queue_wot_material_sync(mat, cleanup_orphans=True, rebind_msgbus=True)
+
+
+def _wot_material_context_changed():
+    # Low-frequency context event (e.g. entering the Shading workspace).  This is
+    # only used to bind per-socket subscriptions for the currently visible WoT
+    # material; it never scans every material or every node in the file.
+    for mat in _wot_material_event_targets(include_recent_fallback=False):
+        _queue_wot_material_sync(mat, cleanup_orphans=False, rebind_msgbus=True)
+
+
+def _clear_wot_material_socket_msgbus(mat_name=None):
+    if mat_name is None:
+        names = tuple(_WOT_MATERIAL_SOCKET_MSGBUS_OWNERS.keys())
+    else:
+        names = (str(mat_name),)
+    for name in names:
+        owner = _WOT_MATERIAL_SOCKET_MSGBUS_OWNERS.pop(name, None)
+        if owner is not None:
+            try:
+                bpy.msgbus.clear_by_owner(owner)
+            except Exception:
+                pass
+
+
+def _refresh_wot_material_socket_msgbus(mat):
+    """Subscribe only to sockets/nodes that belong to this WoT material."""
+    if mat is None or not _wot_material_is_managed(mat):
+        return
+    name = str(mat.name_full)
+    _clear_wot_material_socket_msgbus(name)
+    owner = object()
+    _WOT_MATERIAL_SOCKET_MSGBUS_OWNERS[name] = owner
+
+    def subscribe(struct, prop_name, callback=_wot_material_bound_value_changed):
+        try:
+            # path_resolve(..., False) returns the RNA property itself instead
+            # of its Python value.  This is the documented instance-specific
+            # msgbus form and avoids any type-wide NodeSocket subscription.
+            key = struct.path_resolve(prop_name, False)
+        except Exception:
+            try:
+                key = (struct, prop_name)
+            except Exception:
+                return
+        try:
+            bpy.msgbus.subscribe_rna(
+                key=key,
+                owner=owner,
+                args=(name,),
+                notify=callback,
+                options={'PERSISTENT'},
+            )
+        except Exception:
+            pass
+
+    # The typed panel already contains the logical WoT property list, so this
+    # touches only those few parameter nodes instead of the whole node tree.
+    try:
+        items = tuple(getattr(mat, 'wot_visual_properties', ()))
+    except Exception:
+        items = ()
+    for item in items:
+        prop_type = str(getattr(item, 'prop_type', '') or '')
+        prop_name = str(getattr(item, 'property_name', '') or '')
+        if not prop_name:
+            continue
+        try:
+            nodes = wot_find_property_nodes(mat, prop_name, prop_type)
+        except Exception:
+            nodes = ()
+        if not nodes:
+            continue
+
+        # Instance-bound structure fields are cheap and let rename/re-parent
+        # edits reach the panel without subscribing to bpy.types.Node globally.
+        for node in nodes:
+            subscribe(node, 'name', _wot_material_bound_structure_changed)
+            subscribe(node, 'parent', _wot_material_bound_structure_changed)
+
+        try:
+            if prop_type in {'BOOL', 'INT', 'FLOAT'}:
+                subscribe(nodes[0].outputs[0], 'default_value')
+            elif prop_type == 'VECTOR4':
+                if len(nodes) >= 1:
+                    xyz = nodes[0]
+                    for i in range(min(3, len(xyz.inputs))):
+                        subscribe(xyz.inputs[i], 'default_value')
+                if len(nodes) >= 2:
+                    subscribe(nodes[1].outputs[0], 'default_value')
+            elif prop_type == 'TEXTURE':
+                subscribe(nodes[0], 'image')
+        except Exception:
+            pass
+
+
+def _register_wot_material_msgbus():
+    # Clear the previous broad subscriptions first (important when upgrading the
+    # addon without restarting Blender).
+    try:
+        bpy.msgbus.clear_by_owner(_WOT_MATERIAL_MSGBUS_OWNER)
+    except Exception:
+        pass
+    _clear_wot_material_socket_msgbus()
+
+    # Only low-frequency context changes are global.  Actual shader values are
+    # subscribed per concrete socket by _refresh_wot_material_socket_msgbus().
+    for key in (
+        (bpy.types.Window, 'workspace'),
+        (bpy.types.SpaceNodeEditor, 'shader_type'),
+    ):
+        try:
+            bpy.msgbus.subscribe_rna(
+                key=key,
+                owner=_WOT_MATERIAL_MSGBUS_OWNER,
+                args=(),
+                notify=_wot_material_context_changed,
+                options={'PERSISTENT'},
+            )
+        except Exception:
+            pass
+
+
+@persistent
+def _wot_material_load_post(_dummy):
+    # bpy.msgbus subscriptions are cleared when a .blend is loaded.
+    _WOT_MATERIAL_SYNC_PENDING.clear()
+    _WOT_NODETREE_MATERIAL_CACHE.clear()
+    _WOT_NODETREE_NODE_COUNTS.clear()
+    _WOT_MATERIAL_RECENT.clear()
+    # Keep load_post cheap; tree->material cache is rebuilt lazily from the
+    # currently edited material instead of scanning the whole .blend here.
+    _register_wot_material_msgbus()
+
+
+@persistent
+def _wot_material_depsgraph_update_post(_scene, depsgraph):
+    try:
+        for update in getattr(depsgraph, 'updates', ()):
+            datablock = getattr(update, 'id', None)
+            if isinstance(datablock, bpy.types.Material):
+                # Material datablocks are commonly tagged by ordinary socket/UI
+                # edits.  Values are handled by per-socket msgbus; doing nothing
+                # here also preserves the previous node-count sentinel so a later
+                # NodeTree add/delete event cannot be accidentally masked.
+                pass
+            elif isinstance(datablock, bpy.types.NodeTree):
+                mat = _material_for_updated_tree(datablock)
+                if mat is not None:
+                    try:
+                        ptr = int(datablock.as_pointer())
+                        count = len(datablock.nodes)
+                    except Exception:
+                        ptr, count = None, None
+                    old_count = _WOT_NODETREE_NODE_COUNTS.get(ptr) if ptr is not None else None
+                    if ptr is not None and old_count is None:
+                        _WOT_NODETREE_NODE_COUNTS[ptr] = count
+                        _queue_wot_material_sync(mat, cleanup_orphans=False, rebind_msgbus=True)
+                    elif count != old_count:
+                        # Add/delete is the structural event that must rescan the
+                        # WoT frames (including atomic Vector4 partner cleanup).
+                        _queue_wot_material_sync(mat, cleanup_orphans=True, rebind_msgbus=True)
+            elif isinstance(datablock, bpy.types.Object):
+                _wot_material_slot_changed(datablock)
+    except Exception:
+        pass
+
+
+@persistent
+def _wot_material_undo_post(_dummy):
+    # Never walk every material on Ctrl+Z.  Undo only needs the material that is
+    # visible/active (or, as a fallback, the last two touched materials).
+    for mat in _wot_material_event_targets(include_recent_fallback=True):
+        _queue_wot_material_sync(mat, cleanup_orphans=False, after_undo=True, rebind_msgbus=True)
+
+
+@persistent
+def _wot_material_redo_post(_dummy):
+    for mat in _wot_material_event_targets(include_recent_fallback=True):
+        _queue_wot_material_sync(mat, cleanup_orphans=True, after_undo=False, rebind_msgbus=True)
+
+
 # --- REGISTRATION ---
 addon_keymaps = []
 classes = (
+    WOTMaterialVisualProperty,
     WoT_AddonPreferences,
     PREFERENCES_OT_wot_restore_keymap,
     BigWorld_Material_Panel,
+    WOT_OT_AddBigWorldMaterial,
+    WOT_OT_AddBigWorldMaterialProperty,
+    WOT_OT_SelectMaterialShader,
+    WOT_OT_RemoveBigWorldMaterialProperty,
+    WOT_OT_SetTextureDDSFormat,
+    WOT_OT_SelectTextureImportedPath,
     Import_From_CtreeFile,
     Import_From_ModelFile,
-    Import_From_EffFile,
-    Import_From_VfxFile,
-    Import_WoT_Sequence,
     Import_WoT_Dummy_Load,
-    Import_From_AnimFile,
     Export_ModelFile,
-    Export_VfxFile,
-    EXPORT_OT_scan_wot_memory,
+    Export_DynamicVisual,
     NODE_OT_add_wot_vfx_node,
+    NODE_MT_wot_material_submenu,
     NODE_MT_wot_vfx_submenu,
     MATERIAL_OT_read_uv_bounds,
     WoT_TankItem,                
@@ -1613,24 +3278,53 @@ classes = (
 )
 
 def register():
+    if wot_vfs is not None:
+        # Install import completion handlers BEFORE Blender registers these
+        # operator classes (native File Browser still handles advanced options).
+        wot_vfs.install_import_hooks(__package__)
     for cls in classes:
         bpy.utils.register_class(cls)
 
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import_ctree)
-    bpy.types.TOPBAR_MT_file_import.append(menu_func_import_eff)
-    bpy.types.TOPBAR_MT_file_import.append(menu_func_import_vfx)
-    bpy.types.TOPBAR_MT_file_import.append(menu_func_import_anim)
-    bpy.types.TOPBAR_MT_file_import.append(menu_func_import_seq)
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
     bpy.types.NODE_MT_add.append(menu_func_add_wot_node)
-    bpy.types.TOPBAR_MT_file_export.append(menu_func_export_vfx)
     bpy.types.TOPBAR_MT_window.append(menu_func_window_sandbox)
+    if wot_sound_io is not None:
+        wot_sound_io.register()
+    if wot_vfx_io is not None:
+        wot_vfx_io.register()
+    # Prefab registers its Shift+A entry first. SEQ/editor resources are then
+    # appended immediately beneath it in the same Add menu.
+    if wot_prefab is not None:
+        wot_prefab.register()
+    if wot_seq_io is not None:
+        wot_seq_io.register()
+    if wot_animation_io is not None:
+        wot_animation_io.register()
+    if wot_segmented_chassis is not None:
+        wot_segmented_chassis.register()
+    if wot_vfs is not None:
+        wot_vfs.register()
+    if wot_havok is not None:
+        wot_havok.register()
     
-    if auto_load_vfx_lib_handler not in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.append(auto_load_vfx_lib_handler)
     
-    bpy.types.Material.BigWorld_Shader_Path = bpy.props.StringProperty(name="fx", default="shaders/std_effects/PBS_tank_skinned.fx")
+    bpy.types.Material.wot_shader_ui_mode = bpy.props.EnumProperty(
+        name='Shader Input',
+        items=(('LIST', 'From Game List', 'Choose from all known FX shaders'),
+               ('MANUAL', 'Manual', 'Edit the shader resource path directly')),
+        default='LIST',
+    )
+    bpy.types.Material.BigWorld_Shader_Path = bpy.props.StringProperty(
+        name="fx",
+        default="shaders/std_effects/PBS_tank_skinned.fx",
+        update=_update_bigworld_shader_path,
+    )
+
+    bpy.types.Material.wot_visual_properties = bpy.props.CollectionProperty(type=WOTMaterialVisualProperty)
+    bpy.types.Material.wot_material_initialized = bpy.props.BoolProperty(default=False, options={'HIDDEN'})
+    bpy.types.Material.wot_material_identifier = bpy.props.StringProperty(default="", options={'HIDDEN'})
 
     if 'visual_property_descr_dict' in globals():
         for name, desc in visual_property_descr_dict.items():
@@ -1675,8 +3369,14 @@ def register():
     bpy.types.Scene.wot_gun_index = bpy.props.EnumProperty(items=get_gun_items, update=update_tank_parts)
 
     bpy.types.Scene.wot_model_state = bpy.props.EnumProperty(
-        items=[("NORMAL", "Normal Model", ""), ("CRASHED", "Crashed Model", "")]
+        items=[('NORMAL', 'Normal Model', ''), ('CRASHED', 'Crashed Model', ''),
+               ('HAVOK', 'Havok Model', 'Import physical collision meshes')]
     )
+    bpy.types.Scene.wot_havok_import_mode = bpy.props.EnumProperty(
+        name='Havok Import Mode', items=(
+            ('SIMPLE','Simple Import','Original non-exportable merged preview'),
+            ('PRO','Pro Import','Native Havok editor (default)')),
+        default='PRO')
     bpy.types.Scene.wot_selected_skin = bpy.props.EnumProperty(
         items=get_dynamic_skins, update=update_tank_parts
     )
@@ -1684,6 +3384,11 @@ def register():
         items=get_dynamic_lods
     )
     
+    bpy.types.Scene.wot_segmented_chassis = bpy.props.BoolProperty(
+        name="Segmentli chassis",
+        description="WoT splineDesc/.track verisini kullanarak palet bandını gerçek segment modellerinden oluştur",
+        default=True,
+    )
     bpy.types.Scene.wot_export_with_lods = bpy.props.BoolProperty(name="Export With LODs", default=False)
     bpy.types.Scene.wot_export_lod = bpy.props.EnumProperty(
         name="LOD",
@@ -1713,17 +3418,73 @@ def register():
         return None 
         
     bpy.app.timers.register(safe_init_path, first_interval=1.0)
+    # Do not touch bpy.data here. During add-on registration Blender can expose
+    # bpy.data as _RestrictData, where .objects/.materials are intentionally
+    # unavailable. Material-slot state and node-tree caches are populated lazily
+    # by the panel/depsgraph event paths once Blender is fully initialized.
+    if _wot_material_depsgraph_update_post not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_wot_material_depsgraph_update_post)
+    if _wot_material_undo_post not in bpy.app.handlers.undo_post:
+        bpy.app.handlers.undo_post.append(_wot_material_undo_post)
+    if _wot_material_redo_post not in bpy.app.handlers.redo_post:
+        bpy.app.handlers.redo_post.append(_wot_material_redo_post)
+    if _wot_material_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_wot_material_load_post)
+    _register_wot_material_msgbus()
 
 
 def unregister():
+    global _WOT_MATERIAL_POPUP_PENDING, _WOT_MATERIAL_POPUP_MODE, _WOT_MATERIAL_SYNC_TIMER_RUNNING
+    _WOT_MATERIAL_POPUP_PENDING = False
+    _WOT_MATERIAL_POPUP_MODE = 'EMPTY'
+    _WOT_MATERIAL_SLOT_STATE.clear()
+    _WOT_MATERIAL_SYNC_PENDING.clear()
+    _WOT_NODETREE_MATERIAL_CACHE.clear()
+    _WOT_NODETREE_NODE_COUNTS.clear()
+    _WOT_MATERIAL_RECENT.clear()
+    try:
+        bpy.msgbus.clear_by_owner(_WOT_MATERIAL_MSGBUS_OWNER)
+    except Exception:
+        pass
+    _clear_wot_material_socket_msgbus()
+    try:
+        if bpy.app.timers.is_registered(_invoke_wot_material_popup):
+            bpy.app.timers.unregister(_invoke_wot_material_popup)
+        if bpy.app.timers.is_registered(_flush_wot_material_sync):
+            bpy.app.timers.unregister(_flush_wot_material_sync)
+    except Exception:
+        pass
+    _WOT_MATERIAL_SYNC_TIMER_RUNNING = False
+    for _handler_list, _handler in (
+        (bpy.app.handlers.depsgraph_update_post, _wot_material_depsgraph_update_post),
+        (bpy.app.handlers.undo_post, _wot_material_undo_post),
+        (bpy.app.handlers.redo_post, _wot_material_redo_post),
+        (bpy.app.handlers.load_post, _wot_material_load_post),
+    ):
+        try:
+            if _handler in _handler_list:
+                _handler_list.remove(_handler)
+        except Exception:
+            pass
+    if wot_havok is not None:
+        wot_havok.unregister()
+    if wot_vfs is not None:
+        wot_vfs.unregister()
+    if wot_segmented_chassis is not None:
+        wot_segmented_chassis.unregister()
+    if wot_animation_io is not None:
+        wot_animation_io.unregister()
+    if wot_seq_io is not None:
+        wot_seq_io.unregister()
+    if wot_prefab is not None:
+        wot_prefab.unregister()
+    if wot_vfx_io is not None:
+        wot_vfx_io.unregister()
+    if wot_sound_io is not None:
+        wot_sound_io.unregister()
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import_ctree)
-    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import_eff)
-    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import_vfx)
-    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import_anim)
-    bpy.types.TOPBAR_MT_file_import.remove(menu_func_import_seq)
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
-    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export_vfx)
     bpy.types.NODE_MT_add.remove(menu_func_add_wot_node)
     bpy.types.TOPBAR_MT_window.remove(menu_func_window_sandbox)
     
@@ -1731,8 +3492,6 @@ def unregister():
         km.keymap_items.remove(kmi)
     addon_keymaps.clear()
     
-    if auto_load_vfx_lib_handler in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.remove(auto_load_vfx_lib_handler)
         
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
@@ -1747,8 +3506,10 @@ def unregister():
     del bpy.types.Scene.wot_selected_nation
     del bpy.types.Scene.wot_selected_type
     del bpy.types.Scene.wot_model_state
+    del bpy.types.Scene.wot_havok_import_mode
     del bpy.types.Scene.wot_selected_skin
     del bpy.types.Scene.wot_selected_lod
+    del bpy.types.Scene.wot_segmented_chassis
     del bpy.types.Scene.wot_tank_list
     del bpy.types.Scene.wot_tank_list_index
     del bpy.types.Scene.wot_export_with_lods
@@ -1759,6 +3520,17 @@ def unregister():
     del bpy.types.Scene.wot_chassis_index
     del bpy.types.Scene.wot_turret_index
     del bpy.types.Scene.wot_gun_index
+    for _mat_prop in ("BigWorld_Shader_Path", "wot_shader_ui_mode", "BigWorld_groupOrigin", "wot_visual_properties", "wot_material_initialized", "wot_material_identifier"):
+        try:
+            delattr(bpy.types.Material, _mat_prop)
+        except Exception:
+            pass
+    if 'visual_property_descr_dict' in globals():
+        for _name in visual_property_descr_dict:
+            try:
+                delattr(bpy.types.Material, f"BigWorld_{_name}")
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     register()

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """Blender UI-language independent lookup helpers.
 
-Use this module only for Blender-owned/default UI names. WoT/.visual semantic
-names such as diffuseMap, normalMap or g_detailPower are addon/game data
-identifiers and intentionally remain exact-name lookups.
+Only Blender-owned/default UI names belong here. WoT/.visual semantic names
+such as diffuseMap, normalMap, g_detailPower, particle.* and custom node-group
+socket names are data identifiers and intentionally remain exact-name lookups.
 """
 try:
     import bpy  # type: ignore
@@ -19,7 +19,7 @@ def _norm(value):
 
 
 def translated_variants(name):
-    """Source text plus translations for Blender's currently active locale."""
+    """Return source text plus translations for Blender's active locale."""
     values = [str(name)]
     if bpy is not None:
         tr_api = getattr(getattr(bpy, "app", None), "translations", None)
@@ -45,7 +45,7 @@ def node_by_type(nodes, *node_types, fallback_names=()):
                 _norm(getattr(node, "bl_idname", "")) in wanted):
             return node
 
-    # Compatibility fallback only. It accepts the active UI translation too.
+    # Compatibility fallback. It accepts Blender's active UI translation too.
     for raw in fallback_names:
         for name in translated_variants(raw):
             try:
@@ -68,9 +68,11 @@ def principled_bsdf_node(nodes):
 
 
 def socket_matches(sock, *names):
-    """Match a socket by stable identifier, authored name, or current translation."""
+    """Match a socket by stable identifier, authored name, or UI translation."""
     raw_names = [str(n) for n in names if n is not None]
     wanted_stable = {_norm(n) for n in raw_names}
+
+    # Blender's RNA/socket identifier is not translated and is the safest key.
     sid = _norm(getattr(sock, "identifier", ""))
     if sid and sid in wanted_stable:
         return True
@@ -82,11 +84,11 @@ def socket_matches(sock, *names):
 
 
 def socket_by_identifier(sockets, *names, index=None):
-    """Resolve a socket without depending on an English display label."""
+    """Resolve a socket without relying on an English display label."""
     raw_names = [str(n) for n in names if n is not None]
     wanted = {_norm(n) for n in raw_names}
 
-    # Stable Blender/API identifier has highest priority.
+    # Stable built-in identifier has highest priority.
     for sock in sockets:
         sid = _norm(getattr(sock, "identifier", ""))
         if sid and sid in wanted:
@@ -105,12 +107,12 @@ def socket_by_identifier(sockets, *names, index=None):
         except Exception:
             pass
 
-    # Blender UI display names may be localized.
+    # Built-in UI display names can be localized.
     for sock in sockets:
         if socket_matches(sock, *raw_names):
             return sock
 
-    # Fixed-layout built-in nodes can safely provide an index fallback.
+    # Fixed-layout built-in nodes may provide a safe positional fallback.
     if index is not None:
         try:
             return sockets[int(index)]
@@ -132,7 +134,15 @@ def output_socket(node, *names, index=None):
 
 
 def keymap_by_space_type(keymaps, space_type, fallback_name=None):
-    """Resolve keymap by stable space_type, not a localized keymap display name."""
+    """Resolve a keymap by stable space_type, not a localized display name."""
+    try:
+        for km in keymaps:
+            if getattr(km, "space_type", None) == space_type:
+                return km
+    except Exception:
+        pass
+
+    # Fallback for unusual keyconfigs that do not expose iteration normally.
     if fallback_name:
         for candidate in translated_variants(fallback_name):
             try:
@@ -141,10 +151,24 @@ def keymap_by_space_type(keymaps, space_type, fallback_name=None):
                     return km
             except Exception:
                 pass
+    return None
+
+
+def workspace_by_name(workspaces, name):
+    """Resolve a default Blender workspace across translated UI languages."""
+    for candidate in translated_variants(name):
+        try:
+            ws = workspaces.get(candidate)
+            if ws is not None:
+                return ws
+        except Exception:
+            pass
+
+    wanted = {_norm(v) for v in translated_variants(name)}
     try:
-        for km in keymaps:
-            if getattr(km, "space_type", None) == space_type:
-                return km
+        for ws in workspaces:
+            if _norm(getattr(ws, "name", "")) in wanted:
+                return ws
     except Exception:
         pass
     return None
