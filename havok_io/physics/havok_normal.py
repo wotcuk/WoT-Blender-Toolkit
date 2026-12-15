@@ -714,6 +714,13 @@ def export_normal(arm,filepath):
     return manifest
 
 
+def _normal_panel_mesh(ob):
+    # Pro Regions use their own shared editor. A split mesh may still carry
+    # the legacy normal marker, but its source section text no longer exists.
+    return bool(ob and ob.type=='MESH' and ob.get('wot_havok_normal_mesh')
+                and not (ob.get('wot_havok_surface_editor') and ob.get('hk_v93_region_id') is not None))
+
+
 class OBJECT_OT_normal_new_template_material(bpy.types.Operator):
     bl_idname='object.bw_havok_normal_new_material'
     bl_label='New Template-Based Havok Material'
@@ -721,7 +728,7 @@ class OBJECT_OT_normal_new_template_material(bpy.types.Operator):
     @classmethod
     def poll(cls,context):
         ob=getattr(context,'object',None)
-        return bool(ob and ob.type=='MESH' and ob.get('wot_havok_normal_mesh'))
+        return _normal_panel_mesh(ob)
     def execute(self,context):
         try:
             template=selected_template(context)
@@ -746,8 +753,7 @@ class MATERIAL_OT_normal_apply_template(bpy.types.Operator):
     @classmethod
     def poll(cls,context):
         ob=getattr(context,'object',None)
-        return bool(ob and ob.type=='MESH' and ob.get('wot_havok_normal_mesh')
-                    and ob.active_material is not None)
+        return bool(_normal_panel_mesh(ob) and ob.active_material is not None)
 
     def execute(self,context):
         try:
@@ -782,7 +788,7 @@ class MATERIAL_PT_normal(bpy.types.Panel):
     @classmethod
     def poll(cls,context):
         ob=getattr(context,'object',None)
-        return bool(ob and ob.type=='MESH' and ob.get('wot_havok_normal_mesh'))
+        return _normal_panel_mesh(ob)
     def draw(self,context):
         layout=self.layout
         layout.label(text='Game-derived hknpMaterial templates only',icon='PHYSICS')
@@ -809,12 +815,13 @@ class OBJECT_PT_normal(bpy.types.Panel):
     @classmethod
     def poll(cls,context):
         ob=getattr(context,'object',None)
-        return bool(ob and (ob.get('wot_havok_normal_mesh') or
-                  (ob.type=='ARMATURE' and ob.get('wot_havok_import_mode') in ('NORMAL','PRO'))))
+        return bool(_normal_panel_mesh(ob) or (ob and ob.type=='ARMATURE'
+                    and ob.get('wot_havok_import_mode') in ('NORMAL','PRO')
+                    and not ob.get('hk_v99_editable_import')))
     def draw(self,context):
         ob=context.object;layout=self.layout
         if ob.type == 'ARMATURE':
-            children=[x for x in ob.children if x.type=='MESH' and x.get('wot_havok_normal_mesh')]
+            children=[x for x in ob.children if _normal_panel_mesh(x)]
             if not children:
                 layout.label(text='Graph-only import: select a physics node',icon='INFO');return
             ob=children[0]
@@ -824,7 +831,15 @@ class OBJECT_PT_normal(bpy.types.Panel):
         else:
             layout.label(text='Editable compressed collision / source sections preserved',icon='MESH_DATA')
         layout.label(text='%d vertices, %d faces'%(len(ob.data.vertices),len(ob.data.polygons)))
-        layout.label(text='Source sections: %d'%len(_read_meta(ob)['rows']))
+        if bpy.data.texts.get(ob.get('wot_havok_normal_meta_text','')) is None:
+            # Redraw must never raise repeatedly for a procedural or missing map.
+            if not ob.get('wot_havok_procedural_no_source'):
+                layout.label(text='Source section map unavailable',icon='INFO')
+            return
+        try:meta=_read_meta(ob)
+        except (ValueError,KeyError,TypeError) as exc:
+            layout.label(text='Invalid source section map',icon='INFO');return
+        layout.label(text='Source sections: %d'%len(meta['rows']))
         layout.label(text='Surface tags are separate from physical materials')
         layout.label(text='hk_normal_section FACE attribute stores section ownership')
         layout.label(text='Select Body / Motion / Material nodes for physical properties',icon='INFO')

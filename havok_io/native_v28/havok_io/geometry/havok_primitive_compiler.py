@@ -58,18 +58,30 @@ def point_convex(vertices):
 def box(center,half_extents,axes=None):
     c=vec(center);e=vec(half_extents);R=np.eye(3) if axes is None else np.asarray(axes,dtype=float)
     if min(e)<=0 or R.shape!=(3,3) or not np.allclose(R@R.T,np.eye(3),atol=1e-6) or np.linalg.det(R)<0:raise ValueError('Positive core extents and proper orthonormal row axes required')
-    v=[c+np.array([sx,sy,sz])*e@R for sz in (-1,1) for sy in (-1,1) for sx in (-1,1)]
-    # Explicit six faces; avoids arbitrary OBB orientation from PCA.
-    g=poly(v,[(0,2,3,1),(4,5,7,6),(0,1,5,4),(2,6,7,3),(0,4,6,2),(1,3,7,5)],support_normals=[-R[2],R[2],-R[1],R[1],-R[0],R[0]],analytic_normals=True)
+    # Native Box topology verified against 625 original WoT records.
+    # Local vertex bits encode negative X/Y/Z, and planes are +X,-X,+Y,-Y,+Z,-Z.
+    v=[c+(np.array([sx,sy,sz])*e)@R for sz in (1,-1) for sy in (1,-1) for sx in (1,-1)]
+    faces=[(2,6,4,0),(1,5,7,3),(1,0,4,5),(7,6,2,3),(3,2,0,1),(7,5,4,6)]
+    g=poly(v,faces,support_normals=[R[0],-R[0],R[1],-R[1],R[2],-R[2]],analytic_normals=True)
+    g['faces']=[(i,n,127) for i,n,_ in g['faces']]
+    g['vertexEdges']=[(4,2),(2,0),(4,1),(4,0),(5,2),(5,1),(0,1),(5,0)]
     g['obb']=[x for a,b in zip(R,e) for x in (*a,b)]+[*c,0.5];return g
 
 def cylinder(a,b,radius,*,convex_radius=0.):
     a,b=vec(a),vec(b);r=positive(radius);d=b-a;l=positive(np.linalg.norm(d));u=d/l; cr=float(convex_radius)
     if not math.isfinite(cr) or not 0<=cr<min(r,l/2):raise ValueError("Invalid cylinder convex radius")
-    axis=np.eye(3)[np.argmin(abs(u))];v=np.cross(u,axis);v/=np.linalg.norm(v);w=np.cross(u,v)
+    # Native radial frame: use Y or Z, not the least of all three axes.
+    # Reproduces vertex 0 direction for all 124 original Cylinder records.
+    v=np.cross(u,[0,1,0]) if abs(u[1])<abs(u[2]) else np.cross([0,0,1],u)
+    v/=np.linalg.norm(v);w=np.cross(u,v)
     p=[c+(r-cr)*(math.cos(2*math.pi*j/64)*v+math.sin(2*math.pi*j/64)*w) for c in (a+cr*u,b-cr*u) for j in range(64)]
     fs=[tuple(range(63,-1,-1)),tuple(range(64,128))]+[(j,(j+1)%64,(j+1)%64+64,j+64) for j in range(64)]
-    g=poly(p,fs);g['faces']=[(i,n,127 if n==64 else 8) for i,n,_ in g['faces']];g['a']=[*a,r];g['b']=[*b,0.5000038146972656];g['convex_radius']=cr;return g
+    normals=[-u,u]+[math.cos(2*math.pi*(j+.5)/64)*v+math.sin(2*math.pi*(j+.5)/64)*w for j in range(64)]
+    g=poly(p,fs,support_normals=normals,analytic_normals=True)
+    g['faces']=[(i,n,127 if n==64 else 8) for i,n,_ in g['faces']]
+    # Native vertex-to-edge entry points (not arbitrary incident edges).
+    g['vertexEdges']=[(65,1)]+[(j+2,0) for j in range(1,63)]+[(65,0),(65,2)]+[(1,j) for j in range(1,64)]
+    g['a']=[*a,r];g['b']=[*b,0.5000038146972656];g['convex_radius']=cr;return g
 
 def triangle(vertices):
     p=np.asarray(vertices,dtype=np.float32).astype(float)
@@ -88,5 +100,8 @@ def mass_from_geometry(kind,g,density=1.):
     if kind=='Box':
         o=g['obb'];e=np.array([o[3],o[7],o[11]],float);R=np.array([o[0:3],o[4:7],o[8:11]],float);v=float(8*np.prod(e));m=rho*v
         return dict(volume=v,mass=m,center=np.asarray(o[12:15]),inertia=R.T@np.diag(m*(np.sum(e**2)-e**2)/3)@R)
-    # Cylinder here integrates the 64-sided core, not an ideal analytic circle.
-    return solid(g['vertices'],[(f[0],f[j],f[j+1]) for f in g['polygons'] for j in range(1,len(f)-1)],density=rho)
+    # Convex collision polygons can share an artificial fan diagonal with
+    # another facet. Use an independent triangulated hull for mass, not those
+    # polygon fans. Cylinder still integrates its 64-sided core.
+    from .havok_mass_compiler import convex_solid
+    return convex_solid(g['vertices'],density=rho)

@@ -3,6 +3,8 @@ import json
 import bpy
 from bpy.props import StringProperty, IntProperty, EnumProperty, BoolProperty
 from . import havok_profiles as native
+from .havok_profile_fields import field_ui,field_native
+from bpy.app.handlers import persistent
 
 def ui():
     from . import havok_editor_ui
@@ -12,6 +14,17 @@ def load(root):return json.loads(root.get('hk_profiles_v43','{}'))
 def save(root,rows):root['hk_profiles_v43']=json.dumps(rows)
 def assignments(root):return json.loads(root.get('hk_profile_links_v43','{}'))
 def field_key(p,k):return 'hk43_%s_%s'%(p['number'],k)
+def set_field(root,p,k,value):
+    key=field_key(p,k);root[key]=field_ui(k,value)
+    if k=='maxContactImpulse':root.id_properties_ui(key).update(min=-1.,soft_min=-1.,soft_max=100000.,description='-1 = Unlimited (native maximum); 0 = zero impulse limit')
+def read_field(root,p,k,value):return field_native(k,root.get(field_key(p,k),value))
+@persistent
+def migrate_impulse_ui(_unused=None):
+    for root in getattr(bpy.data,'objects',()):
+        if 'hk_profiles_v43' not in root or root.library:continue
+        for p in load(root).values():
+            if 'maxContactImpulse' in p['values'] and not p.get('deleted'):
+                k='maxContactImpulse';set_field(root,p,k,root.get(field_key(p,k),p['values'][k]))
 def name_key(p):return 'hk43_name_%s'%p['number']
 def init(root,raw):
     _,_,rows,_,_=native.catalog(raw)
@@ -19,7 +32,7 @@ def init(root,raw):
     for n,(key,p) in enumerate(rows.items()):
         idx=counters.get(p['kind'],0);counters[p['kind']]=idx+1
         p['number']=n;p['label_index']=idx;p['name']=p.get('native_name') or 'Profile %d'%idx;root[name_key(p)]=p['name']
-        for k,v in p['values'].items():root[field_key(p,k)]=v
+        for k,v in p['values'].items():set_field(root,p,k,v)
     save(root,rows)
 
 def selection_key(ob,kind,region=-1):
@@ -89,7 +102,7 @@ class HK_OT_profile_select(bpy.types.Operator):
             index=max((p.get('label_index',p.get('element',-1)) for p in rows.values() if p['kind']==self.kind),default=-1)+1
             p={'kind':self.kind,'number':n,'label_index':index,'name':'Profile %d'%index,'base':base[0], 'values':dict(base[1]['values'] if base[1] else native.DEFAULTS[self.kind])}
             key='NEW_%d'%n;rows[key]=p;root[name_key(p)]=p['name']
-            for k,v in p['values'].items():root[field_key(p,k)]=root.get(field_key(base[1],k),v) if base[1] and not base[1].get('deleted') else v
+            for k,v in p['values'].items():set_field(root,p,k,root.get(field_key(base[1],k),v) if base[1] and not base[1].get('deleted') else v)
             save(root,rows)
         if key!='NONE' and (key not in rows or rows[key]['kind']!=self.kind or rows[key].get('deleted')):return {'CANCELLED'}
         if key==current(root,ob,self.kind,self.region):return {'FINISHED'}
@@ -104,6 +117,9 @@ class HK_OT_profile_expand(bpy.types.Operator):
     def execute(self,context):
         ob=context.scene.objects.get(self.target);root=ui().root_of(ob) if ob else None
         if not root:return {'CANCELLED'}
+        for p in load(root).values():
+            if 'maxContactImpulse' in p['values'] and not p.get('deleted'):
+                k='maxContactImpulse';set_field(root,p,k,root.get(field_key(p,k),p['values'][k]))
         opened=json.loads(ob.get('hk_profile_expanded','{}'));opened[self.key]=not opened.get(self.key,False);ob['hk_profile_expanded']=json.dumps(opened);ui().redraw();return {'FINISHED'}
 
 
@@ -118,7 +134,7 @@ class HK_OT_profile_complete_fields(bpy.types.Operator):
         for k,v in native.DEFAULTS[p['kind']].items():
             if k not in p['values']:
                 p['values'][k]=v
-                root[field_key(p,k)]=root.get(field_key(p,k),v)
+                set_field(root,p,k,root.get(field_key(p,k),v))
         save(root,rows);ui().redraw();return {'FINISHED'}
 
 
@@ -151,6 +167,7 @@ def panel(layout,root,ob,kind,title,region=-1,body=None):
         else:box.label(text='New profile (assigned on export)')
         from .havok_native_bodies import MOTION_FIELDS
         labels=dict(MOTION_FIELDS);labels.update(dynamicFriction='Dynamic Friction',staticFriction='Static Friction',restitution='Restitution',density='Density',elasticity='Elasticity',breakingStrength='Breaking Strength',yieldStrength='Yield Strength',destructionRadius='Destruction Radius')
+        labels.update(maxContactImpulse='Max Contact Impulse (-1 Unlimited)',fractionOfClippedImpulseToApply='Clipped Impulse Fraction')
         labels.update(restitution='Restitution (Bounce)',elasticity='Elasticity (Fracture)',
                       frictionCombinePolicy='Friction Combine Policy (Integer)',restitutionCombinePolicy='Bounce Combine Policy (Integer)',
                       **{'deactivationSettings.maxDistSqrd':'Sleep Distance Squared',
@@ -191,7 +208,7 @@ def export(root,raw):
         d=p.get('destruction_material')
         if d and rows.get(native.pid('DESTRUCTION',d['item'],d['element']),{}).get('deleted'):
             bindings.setdefault(('DESTRUCTION',p['item'],p['element']),'NONE')
-    values={key:{k:root.get(field_key(p,k),v) if not p.get('deleted') else v for k,v in p['values'].items()} for key,p in rows.items()}
+    values={key:{k:read_field(root,p,k,v) if not p.get('deleted') else v for k,v in p['values'].items()} for key,p in rows.items()}
     # Unassigned new profiles have no native table destination and remain in the .blend.
     return native.patch_profiles(raw,rows,bindings,values)
 

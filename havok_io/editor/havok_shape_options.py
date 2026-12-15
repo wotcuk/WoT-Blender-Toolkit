@@ -12,4 +12,5 @@ def validate(values):
     return out
 
 def fresh_options(ob):
-    return validate(dict(DEFAULTS,**json.loads(ob.get(KEY,'{}'))))
+    from .havok_collision_overrides import shape_value
+    return validate(dict(DEFAULTS,**json.loads(ob.get(KEY,'{}')))|shape_value(ob))

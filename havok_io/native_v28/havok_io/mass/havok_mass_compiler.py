@@ -41,6 +41,31 @@ def solid(vertices,triangles,*,density=1.0):
     return dict(volume=v,mass=rho*v,center=c+o,inertia=I)
 
 
+def hull_triangles(vertices):
+    """Condition the hull, then orient each facet using its support normal.
+    No vertex jitter, no 256-vertex limit (this is also used for mass proxies).
+    """
+    from scipy.spatial import ConvexHull,QhullError
+    p=np.unique(np.asarray(vertices,dtype=float),axis=0)
+    if p.ndim!=2 or p.shape[1]!=3 or len(p)<4 or not np.isfinite(p).all():raise ValueError('Convex hull needs four finite points')
+    o=p.mean(0);_,s,axes=np.linalg.svd(p-o,full_matrices=False)
+    if len(s)!=3 or s[-1]<=s[0]*np.finfo(float).eps*max(len(p),3):raise ValueError('No full dimensional hull')
+    tr=axes.T/s
+    try:q=ConvexHull((p-o)@tr)
+    except QhullError as exc:raise ValueError('No full dimensional hull') from exc
+    normals=q.equations[:,:3]@tr.T;faces=[]
+    for f,n in zip(q.simplices,normals):
+        f=list(map(int,f));a,b,c=p[f]
+        if np.cross(b-a,c-a)@n<0:f.reverse()
+        faces.append(f)
+    return p,faces
+
+
+def convex_solid(vertices,*,density=1.):
+    p,f=hull_triangles(vertices)
+    return solid(p,f,density=density)
+
+
 def combine(parts,*,mass=None):
     parts=list(parts)
     if not parts:raise ValueError('No parts')

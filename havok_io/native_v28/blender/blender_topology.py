@@ -115,34 +115,35 @@ def imported_convex_template(model,ob,*,density,accepted_flags=(2371,)):
     return dict(kind='Convex',mode='solid',density=float(density),flags=val('flags'),user_data=val('userData'),convex_radius=val('convexRadius'),max_penetration=val('maxAllowedPenetration'))
 
 
-def build_asset(root,depsgraph,*,model=None,surface_adapter=None,fracture_adapter=None):
+def build_asset(root,depsgraph,*,model=None,surface_adapter=None,fracture_adapter=None,scene_adapter=None):
     """Walk CURRENT parent/children tree. Explicit draft templates required.
     Imported ordinary Body profile assignment and UI scalar changes are live.
     Compounds use identity instances with all leaf transforms baked into body
     space; no shape-sharing or native instance metadata transfer is implied.
     """
-    if ROOT_KEY not in root:raise ValueError('Missing V30 resource settings')
-    a=json.loads(root[ROOT_KEY]);a.update(shapes={},bodies={});a.setdefault('materials',{});a.setdefault('motions',{})
+    if scene_adapter is None and ROOT_KEY not in root:raise ValueError('Missing V30 resource settings')
+    a=scene_adapter.settings(root) if scene_adapter is not None else json.loads(root[ROOT_KEY]);a.update(shapes={},bodies={});a.setdefault('materials',{});a.setdefault('motions',{})
     obs=descendants(root);seen=set();used=set();rootframe=root.evaluated_get(depsgraph).matrix_world
     imported=any(o.get('hk_editor_kind')=='BODY' and not o.get('hk_author_draft') for o in obs)
     view=None
-    if imported or NATIVE_KEY in root:
+    if scene_adapter is None and (imported or NATIVE_KEY in root):
         model=load_native(root) if model is None else model
         # Reject any unsupported resource even if its Blender nodes were deleted.
         types={model['types'][r['type']]['name'] for r in model['records'].values()}
         if any((t.startswith('hknd') and fracture_adapter is None) or (t.startswith('hknp') and t.endswith('Shape') and t not in ({'hknpConvexShape','hknpCompoundShape','hknpTriangleShape','hknpBoxShape','hknpSphereShape','hknpCylinderShape'} | ({'hknpCompressedMeshShape'} if surface_adapter else set()))) for t in types):
             raise ValueError('V30 imported rigid path cannot represent this source geometry or destruction resource')
-        view=collect(root,model)
+        view=collect(root,model,resolve_region_contacts=surface_adapter is not None)
         if any(p['code'] not in PENDING_OK for p in view['pending']):raise ValueError('Unresolved imported editor edits: '+str(view['pending']))
     surface_shapes, surface_nodes = surface_adapter(root,depsgraph,model) if surface_adapter else ({},set())
     def role(o):return o.get('hk_editor_kind')
     def spec(o,required=True):
+        if scene_adapter is not None:return scene_adapter.node_spec(o,required)
         if NODE_KEY not in o:
             if required:raise ValueError('Missing explicit semantic template: '+o.name)
             return {}
         return json.loads(o[NODE_KEY])
     def ident(o):
-        k=o.get(ID_KEY)
+        k=o.get(ID_KEY) if scene_adapter is None else scene_adapter.node_id(o)
         if not isinstance(k,str) or not k or k in seen:raise ValueError('Missing or duplicate V30 node identity: '+o.name)
         seen.add(k);return k
     def check(o):
@@ -156,6 +157,9 @@ def build_asset(root,depsgraph,*,model=None,surface_adapter=None,fracture_adapte
         if set(options)-{'dynamic','mutable','mass_policy','user_data','shape_mass_cache','imported_shape_properties','radius_policy'}:raise ValueError('Unsupported Compound template')
         a['shapes'][sid]=dict(kind='Compound',instances=children,**options);return sid
     def ordered(children):
+        children=list(children)
+        if scene_adapter is not None:
+            children=[o for o in children if not scene_adapter.skip_node(o,surface_shapes,used)]
         return sorted(children,key=lambda o:spec(o,False).get('ordinal',2**31))
     def geometry(o,bodyframe):
         check(o);kind=role(o)
@@ -175,7 +179,11 @@ def build_asset(root,depsgraph,*,model=None,surface_adapter=None,fracture_adapte
                 s=convex_promotion(s,g['vertices'])
             elif s['kind'] in ('Box','Sphere','Cylinder'):
                 from .blender_primitive_import import fit
-                s=fit(s,g['vertices'],BASIS@rel@BASIS.T)
+                try:s=fit(s,g['vertices'],BASIS@rel@BASIS.T)
+                except ValueError:
+                    if scene_adapter is None or s['kind']=='Sphere':raise
+                    from ..havok_mesh_edit_policy import convex_promotion
+                    s=convex_promotion(s,g['vertices'])
             elif s['kind']=='Convex':
                 from ..havok_mesh_edit_policy import adapt_convex
                 s=adapt_convex(s,g['vertices'])
@@ -183,7 +191,8 @@ def build_asset(root,depsgraph,*,model=None,surface_adapter=None,fracture_adapte
             if s['kind']=='Triangle':
                 if len(g['vertices'])!=3 or len(g['faces'])!=1:raise ValueError('Triangle requires exactly three vertices and one face')
                 s['vertices']=[g['vertices'][j] for j in g['faces'][0]]
-            a['shapes'][sid]=s
+            from ..havok_collision_overrides import apply_shape
+            a['shapes'][sid]=apply_shape(o,s)
             return dict(shape=sid,shapeTag=tag,destructionTag=dtag)
         if kind in GROUPS:
             options=spec(o,False);
@@ -201,10 +210,15 @@ def build_asset(root,depsgraph,*,model=None,surface_adapter=None,fracture_adapte
                     if o.children:raise ValueError('Empty mesh instance has geometry')
                     child=sid;a['shapes'][child]=empty
                 elif surface:
-                    if o.children:raise ValueError('Surface instance must be a leaf')
+                    if any(c.as_pointer() not in surface_nodes for c in o.children):raise ValueError('Surface instance must be a leaf')
                     rows=surface_shapes.pop(o.as_pointer(),[])
-                    if len(rows)!=1:raise ValueError('Missing or split native Surface instance')
-                    child,g=rows[0];a['shapes'][child]=g
+                    if len(rows)!=1:
+                        if scene_adapter is None or not rows:raise ValueError('Missing or split native Surface instance')
+                        children=[]
+                        for cid,g in rows:
+                            a['shapes'][cid]=g;children.append(dict(shape=cid,shapeTag=65535,destructionTag=65535))
+                        child=compound(sid,children,{'mass_policy':'sum_nonoverlapping'})
+                    else:child,g=rows[0];a['shapes'][child]=g
                 else:
                     children=[geometry(c,frame) for c in ordered(o.children)]
                     if opts is not None:child=compound(sid,children,opts)
@@ -222,7 +236,7 @@ def build_asset(root,depsgraph,*,model=None,surface_adapter=None,fracture_adapte
                 from .blender_convex_sections import group_shape
                 a['shapes'][sid]=group_shape(section_kind,options,o.children,bodyframe,depsgraph,check=check,ident=ident,spec=spec,geometry=geometry,asset=a)
                 return dict(shape=sid,shapeTag=tag,destructionTag=dtag)
-            children=[geometry(c,bodyframe) for c in o.children]
+            children=[geometry(c,bodyframe) for c in ordered(o.children)] if scene_adapter is not None else [geometry(c,bodyframe) for c in o.children]
             # INSTANCE is one edge in the editor, not necessarily a compound.
             if kind=='INSTANCE' and len(children)==1 and not options:
                 ch=children[0]
@@ -235,7 +249,9 @@ def build_asset(root,depsgraph,*,model=None,surface_adapter=None,fracture_adapte
     def body(o):
         check(o);bid=ident(o);s=spec(o);opts=s.pop('compound',{});shapeless=s.pop('imported_shapeless',False);empty=s.pop('empty_mesh',None);frame=o.evaluated_get(depsgraph).matrix_world
         pos,rot=_rigid(_matrix(rootframe.inverted() @ frame));s['position']=pos;s['rotation']=rot
-        if o.get('hk_author_draft'):
+        if scene_adapter is not None:
+            s=scene_adapter.body_spec(root,o,s,a)
+        elif o.get('hk_author_draft'):
             s.setdefault('name',str(o.get('hk_author_label',o.name)))
             policy=s.pop('mass_policy','fixed')
             if policy not in ('fixed','density'):raise ValueError('Unknown Body mass policy')
@@ -249,24 +265,26 @@ def build_asset(root,depsgraph,*,model=None,surface_adapter=None,fracture_adapte
         allowed=set(BODY_FIELDS)|{'name','motionType','material','motion','body_flags','mass','position','rotation','positionW','linearVelocity','angularVelocity','inertia_multiplier','auto_drag','drag','allow_imported_null_motion'}
         if set(s)-allowed:raise ValueError('Unsupported Body template keys: '+str(sorted(set(s)-allowed)))
         fracture_children=[c for c in o.children if role(c)=='PIECE']
-        if fracture_children and fracture_adapter is not None:
-            if len(fracture_children)!=1 or len(o.children)!=1 or o.as_pointer() in surface_shapes:
+        if fracture_adapter is not None and (fracture_children or (scene_adapter is not None and scene_adapter.needs_fracture(o))):
+            if scene_adapter is None and (len(fracture_children)!=1 or len(o.children)!=1 or o.as_pointer() in surface_shapes):
                 raise ValueError('Fracture Body requires one root Piece and no duplicate Body geometry')
             children=fracture_adapter(o,bid,s,frame,a,used,seen,view)
         else:
             children=[geometry(c,frame) for c in ordered(o.children) if c.as_pointer() not in surface_nodes]
         for sid,surface in surface_shapes.pop(o.as_pointer(),[]):
             if sid in a['shapes']:raise ValueError('Duplicate surface shape identity')
-            if s['motionType']!=0:raise ValueError('V31 Surface requires Static Body')
+            if s['motionType']!=0:
+                if scene_adapter is None:raise ValueError('V31 Surface requires Static Body')
+                surface.setdefault('density',1.);surface.setdefault('mesh_mass_policy','solid_or_hull')
             a['shapes'][sid]=surface;children.append(dict(shape=sid,shapeTag=65535,destructionTag=65535))
         if empty is not None:
             if children or s['motionType']!=0:raise ValueError('Empty mesh must be static without geometry')
             a['shapes']['empty:'+bid]=empty;children=[dict(shape='empty:'+bid,shapeTag=65535,destructionTag=65535)]
-        if not children and not (shapeless and fracture_adapter is not None):raise ValueError('Body has no supported geometry: '+o.name)
+        if not children and not (fracture_adapter is not None and (shapeless or (scene_adapter is not None and scene_adapter.allows_shapeless(o)))):raise ValueError('Body has no supported geometry: '+o.name)
         if not children:s['shape']=None
         elif len(children)==1 and not opts and set(children[0])=={'shape','shapeTag','destructionTag'} and all(children[0][k]==65535 for k in ('shapeTag','destructionTag')):s['shape']=children[0]['shape']
         else:
-            if any(c.get('hk_author_draft') for c in o.children):opts.setdefault('mass_policy','sum_nonoverlapping')
+            if any(c.get('hk_author_draft') for c in o.children) and (scene_adapter is None or not opts):opts.setdefault('mass_policy','sum_nonoverlapping')
             s['shape']=compound('compound:'+bid,children,opts)
         a['bodies'][bid]=s
     def auxiliary(o):

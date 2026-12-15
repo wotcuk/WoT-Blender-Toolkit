@@ -19,4 +19,4 @@ def require():
         from scipy.spatial import ConvexHull
         from scipy.spatial.transform import Rotation
     except (ImportError,OSError,ValueError) as exc:
-        raise RuntimeError('Havok compiler dependencies unavailable: '+str(exc)+'. Run ARES_Havok_Install_Dependencies.cmd, restart Blender, then reimport (Pro Import).') from exc
+        raise RuntimeError('Havok compiler dependencies unavailable: '+str(exc)+'. Run ARES_Havok_Install_Dependencies.cmd and restart Blender. Retry Easy export directly; reimport only if Pro import previously fell back. Dependency directory: '+str(dependency_path())) from exc

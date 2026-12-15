@@ -1745,7 +1745,7 @@ def draw_starters(layout,new_asset):
 def shape_options_source(ob):
     root=root_of(ob);body=body_of(ob)
     if ob.get('hk_editor_kind')!='CONVEX' or not root or body is None:return None
-    if root.get('wot_havok_procedural_no_source') and ob.get('hk_author_draft') and body.get('hk_v59_explicit_motion') and v59.get_mode(body)!='FRACTURE':
+    if root.get('wot_havok_procedural_no_source') and ob.get('hk_author_draft') :
         from .havok_shape_options import fresh_options
         return ('fresh',fresh_options(ob))
     if v61.rigid_root(root) and v61.state.NODE in ob and ob.get('hk_v39_section_shape') is None:
@@ -1753,6 +1753,92 @@ def shape_options_source(ob):
         if t.get('kind')=='Convex' and t.get('mode','solid')=='solid' and t.get('shape_mass_cache') in (None,'geometry'):
             return ('native',t)
     return None
+
+def _region_pen_id(ob):
+    rid=ob.get('hk_v93_region_id')
+    if rid is not None:return int(rid)
+    selected=set(face_values(ob,REGION_ID,True));all_ids=set(face_values(ob,REGION_ID))
+    return next(iter(selected)) if len(selected)==1 else (next(iter(all_ids)) if len(all_ids)==1 else -1)
+def _region_pen_get(ob):
+    from .havok_collision_overrides import region_value
+    from .havok_shape_options import DEFAULTS
+    return region_value(ob,_region_pen_id(ob)).get('max_penetration',DEFAULTS['max_penetration'])
+def _region_pen_set(ob,v):
+    from .havok_collision_overrides import REGION_KEY
+    rid=_region_pen_id(ob)
+    if rid<0:return
+    rows=json.loads(ob.get(REGION_KEY,'{}'));rows[str(rid)]=float(v);ob[REGION_KEY]=json.dumps(rows)
+def _part_pen_get(ob):
+    from .havok_collision_overrides import shape_value
+    from .havok_shape_options import DEFAULTS,fresh_options
+    explicit=shape_value(ob)
+    if explicit:return explicit['max_penetration']
+    meshes=piece_shapes(ob) if ob.get('hk_editor_kind')=='PIECE' else [ob]
+    for mesh in meshes:
+        explicit=shape_value(mesh)
+        if explicit:return explicit['max_penetration']
+        root=root_of(mesh)
+        if root is not None and root.get('wot_havok_procedural_no_source'):return fresh_options(mesh)['max_penetration']
+        spec=v61.spec(mesh)
+        if 'max_penetration' in spec:return spec['max_penetration']
+        # Imported destruction leaves may store the value only in the native record.
+        try:
+            from .native_v28.blender_rigid_import import load_native,values
+            return values(load_native(root),record(mesh)['shape'])['$.maxAllowedPenetration']
+        except (KeyError,TypeError,ValueError,AttributeError):pass
+    return DEFAULTS['max_penetration']
+def _part_pen_set(ob,v):
+    from .havok_collision_overrides import SHAPE_KEY
+    ob[SHAPE_KEY]=float(v)
+    if ob.get('hk_editor_kind')=='PIECE':
+        for mesh in piece_shapes(ob):
+            # Earlier popup overrides on a child must not shadow the new Part value.
+            if SHAPE_KEY in mesh:del mesh[SHAPE_KEY]
+
+class HK_OT_collision_overrides(bpy.types.Operator):
+    bl_idname='object.hk_collision_overrides';bl_label='Collision Settings';bl_options={'UNDO'}
+    region:IntProperty(default=-1,options={'HIDDEN'})
+    native_shape:BoolProperty(default=False,options={'HIDDEN'})
+    collision_control:IntProperty(name='Collision Control (native flags)',min=0,max=65535)
+    look_ahead:FloatProperty(name='Collision Look-ahead Distance',min=0.)
+    penetration:FloatProperty(name='Maximum Penetration',min=0.,precision=6)
+    def invoke(self,context,event):
+        from .havok_collision_overrides import body_values,region_value
+        from .havok_shape_options import DEFAULTS
+        ob=context.object
+        if self.region>=0:self.penetration=region_value(ob,self.region).get('max_penetration',DEFAULTS['max_penetration'])
+        elif self.native_shape:
+            from .havok_collision_overrides import SHAPE_KEY
+            from .native_v28.blender_rigid_import import load_native,values
+            try:
+                self.penetration=ob.get(SHAPE_KEY,values(load_native(root_of(ob)),record(ob)['shape'])['$.maxAllowedPenetration'])
+            except Exception as exc:self.report({'ERROR'},str(exc));return {'CANCELLED'}
+        else:
+            v=body_values(ob);self.collision_control=v.get('collisionCntrl',0);self.look_ahead=v.get('collisionLookAheadDistance',0.)
+        return context.window_manager.invoke_props_dialog(self,width=390)
+    def draw(self,context):
+        if self.native_shape:self.layout.prop(self,'penetration')
+        elif self.region>=0:
+            self.layout.prop(self,'penetration');self.layout.label(text='Applies only if exported as a native convex primitive.',icon='INFO')
+        else:
+            self.layout.prop(self,'collision_control');self.layout.prop(self,'look_ahead')
+    def execute(self,context):
+        from .havok_collision_overrides import BODY_KEY,REGION_KEY,validate_body
+        ob=context.object
+        if not ob or not root_of(ob):return {'CANCELLED'}
+        root=root_of(ob)
+        if not (root.get('wot_havok_procedural_no_source') or v61.is_live(root)):return {'CANCELLED'}
+        if self.region>=0:
+            if not ob.get('wot_havok_surface_editor'):return {'CANCELLED'}
+            rows=json.loads(ob.get(REGION_KEY,'{}'));rows[str(self.region)]=self.penetration;ob[REGION_KEY]=json.dumps(rows)
+        elif self.native_shape:
+            from .havok_collision_overrides import SHAPE_KEY
+            if ob.get('hk_editor_kind')!='CONVEX' or not v61.is_live(root):return {'CANCELLED'}
+            ob[SHAPE_KEY]=self.penetration
+        else:
+            if ob.get('hk_editor_kind')!='BODY' or not root.get('wot_havok_procedural_no_source'):return {'CANCELLED'}
+            ob[BODY_KEY]=json.dumps(validate_body(dict(collisionCntrl=self.collision_control,collisionLookAheadDistance=self.look_ahead)))
+        redraw();return {'FINISHED'}
 
 class HK_OT_v62_shape_options(bpy.types.Operator):
     bl_idname='object.hk_v62_shape_options';bl_label='Solid Convex Properties';bl_options={'UNDO'}
@@ -1766,9 +1852,10 @@ class HK_OT_v62_shape_options(bpy.types.Operator):
         self.density=t.get('density',1.);self.convex_radius=t.get('convex_radius',0.);self.max_penetration=t.get('max_penetration',.01)
         return context.window_manager.invoke_props_dialog(self,width=380)
     def draw(self,context):
-        for k in ('density','convex_radius','max_penetration'):self.layout.prop(self,k)
+        body=body_of(context.object)
+        if not (body and v59.get_mode(body)=='FRACTURE'):self.layout.prop(self,'density')
+        self.layout.prop(self,'convex_radius')
         self.layout.label(text='Body mass remains the user-defined total.',icon='INFO')
-        self.layout.label(text='Penetration is stored at native half precision.')
         self.layout.label(text='Nonzero radius: validate after geometry edits.')
     def execute(self,context):
         from .havok_shape_options import validate,KEY
@@ -1951,6 +2038,8 @@ class HK_PT_editor(bpy.types.Panel):
                 if v61.is_live(root):
                     l.label(text='Imported asset / live native editing',icon='CHECKMARK')
                     l.operator('object.hk_v61_unlock',text='Enable viewport transforms',icon='UNLOCKED')
+                    if root.get('hk_v99_validation','').startswith('NOT CONVERTED'):
+                        l.label(text='Native import incomplete (see console)',icon='INFO')
                 else:
                     l.label(text='Import adapter not migrated',icon='ERROR')
                     why=str(root.get('hk_v34_migration_status') or root.get('hk_v28_capture_status') or 'Reimport using Pro Import')
@@ -2041,8 +2130,11 @@ class HK_PT_editor(bpy.types.Panel):
                 op=box.operator('object.hk_surface_bone_init',text='Bone Index (Auto)');op.target=ob.name;op.region_id=rid
             key='hk_pro_surface_mass_%d'%rid
             if key in ob:box.prop(ob,'["'+key+'"]',text='Region Mass (kg, 0 Auto)')
+            else:box.label(text='Region Mass: Auto')
+            penrow=box.row();penrow.enabled=procedural or v61.is_live(root);penrow.prop(ob,'hk_pro_region_pen_ui',text='Max Penetration (m)')
             if body and v59.get_mode(body)!='FRACTURE':box.label(text='Body mass takes priority',icon='INFO')
-            box.label(text='CompressedMesh collision',icon='MESH_DATA')
+            box.label(text='Auto primitive / CompressedMesh collision',icon='MESH_DATA')
+            
             op=box.operator('object.hk_v63_mesh_edit',text='Edit Surfaces',icon='EDITMODE_HLT');op.target=ob.name
             box.operator('object.hk_v93_deselect_region',text='Deselect',icon='X')
             if body and procedural and v59.get_mode(body)=='FRACTURE':box.operator('object.hk_v59_connection',text='Connect Selected Parts / Regions',icon='LINKED').action='ADD'
@@ -2086,6 +2178,8 @@ class HK_PT_editor(bpy.types.Panel):
                 if key in ob:massrow.prop(ob,'["'+key+'"]',text='Region Mass (kg, 0 Auto)')
                 else:
                     massrow.label(text='Region Mass: Auto');op=massrow.operator('object.hk_pro_surface_mass_init',text='Edit',icon='ADD');op.target=ob.name;op.region_id=int(scope)
+            if scope>=0:
+                penrow=mapping.row();penrow.enabled=procedural or v61.is_live(root);penrow.prop(ob,'hk_pro_region_pen_ui',text='Max Penetration (m)')
             if scope<0:mapping.label(text='Select one region to edit its bone mapping.',icon='INFO')
             surface_contact_panel(l,root,ob,scope,{},sc)
             return
@@ -2130,11 +2224,14 @@ class HK_PT_editor(bpy.types.Panel):
             if procedural and not (piece and is_group):
                 massrow=box.row()
                 massrow.prop(mapped,'hk_pro_part_mass_ui',text='Part Mass (kg, 0 Auto)')
+                box.prop(mapped,'hk_pro_part_pen_ui',text='Max Penetration (m)')
                 if body is not None and v59.get_mode(body)!='FRACTURE':
                     box.label(text='Part mass retained; Body mass takes priority (Static: inactive).',icon='INFO')
                 else:box.label(text='0 = density x hull volume',icon='INFO')
             elif procedural and piece and is_group:
                 box.label(text='Group mass = sum of physical child Part masses',icon='INFO')
+            elif not (piece and is_group):
+                penrow=box.row();penrow.enabled=v61.is_live(root);penrow.prop(mapped,'hk_pro_part_pen_ui',text='Max Penetration (m)')
             if kind=='CONVEX':
                 box.label(text='Convex collision mesh',icon='MESH_DATA')
                 op=box.operator('object.hk_v63_mesh_edit',text='Finish Mesh Edit' if ob.mode=='EDIT' else 'Edit Mesh',icon='EDITMODE_HLT');op.target=ob.name
@@ -2154,7 +2251,7 @@ class HK_PT_editor(bpy.types.Panel):
                 if opts:
                     _,values=opts;shape_box=box.box();shape_box.label(text='Solid Convex Physics',icon='MOD_PHYSICS')
                     shape_box.label(text='Radius %.5g m | Density %.5g'%(values.get('convex_radius',0.),values.get('density',1.)))
-                    shape_box.operator('object.hk_v62_shape_options',text='Edit Collision Properties',icon='PREFERENCES')
+                    row=shape_box.row();row.operator_context='INVOKE_DEFAULT';row.operator('object.hk_v62_shape_options',text='Edit Collision Properties',icon='PREFERENCES')
             box.label(text='Local transform')
             col=box.column();col.enabled=kind=='CONVEX' or bool(ob.get('hk_author_draft')) or v61.can_transform(ob);col.prop(ob,'location',text='');col.prop(ob,'rotation_quaternion' if ob.rotation_mode=='QUATERNION' else 'rotation_euler',text='Rotation')
             if kind=='CONVEX' and not ob.get('hk_author_draft'):
@@ -2252,6 +2349,8 @@ class HK_PT_editor(bpy.types.Panel):
             if sc.hk_editor_advanced:
                 speed.prop(ob,'hk_angular_velocity',text='Angular XYZ (rad/s)')
                 draw_fields(box,ob,br,('collisionFilterInfo','collisionLookAheadDistance','collisionCntrl','qualityId','activationPriority','extraFlags'))
+                if procedural:
+                    row=box.row();row.operator_context='INVOKE_DEFAULT';row.operator('object.hk_collision_overrides',text='Body Collision Settings',icon='PREFERENCES')
             if (drafting or mt==2 or (live and mt==1)) and (not explicit or mt!=0):
                 profiles.panel(l,root,ob,'MOTION','Motion Profile')
             if not (procedural and v59.get_mode(ob)=='FRACTURE'):
@@ -2874,7 +2973,7 @@ class HK_OT_v3_pick_link(bpy.types.Operator):
         redraw()
         return {'FINISHED'}
 
-_CLASSES=author.CLASSES+modui.CLASSES+profiles.CLASSES+v61.CLASSES+_V63_CLASSES+(HK_OT_surface_bone_init,HK_OT_pro_surface_mass_init,HK_OT_surface_view,HK_OT_graph_view,HK_OT_pick,HK_OT_velocity_action,HK_OT_related,HK_OT_tree_node,HK_OT_motion_type,HK_OT_surface_region,HK_OT_v59_body_mode,HK_OT_v59_starter,HK_OT_v59_connection,HK_OT_v59_check,HK_OT_v62_shape_options,HK_PT_v59_start,HK_PT_editor,HK_OT_hier_reparent,HK_OT_hier_validate,HK_OT_attach_existing,HK_OT_add_fracture_group,HK_OT_v3_pick_link,HK_OT_clear_preview,HK_OT_legacy_axis_correct,HK_OT_legacy_axis_revert)
+_CLASSES=author.CLASSES+modui.CLASSES+profiles.CLASSES+v61.CLASSES+_V63_CLASSES+(HK_OT_surface_bone_init,HK_OT_pro_surface_mass_init,HK_OT_surface_view,HK_OT_graph_view,HK_OT_pick,HK_OT_velocity_action,HK_OT_related,HK_OT_tree_node,HK_OT_motion_type,HK_OT_surface_region,HK_OT_v59_body_mode,HK_OT_v59_starter,HK_OT_v59_connection,HK_OT_v59_check,HK_OT_v62_shape_options,HK_OT_collision_overrides,HK_PT_v59_start,HK_PT_editor,HK_OT_hier_reparent,HK_OT_hier_validate,HK_OT_attach_existing,HK_OT_add_fracture_group,HK_OT_v3_pick_link,HK_OT_clear_preview,HK_OT_legacy_axis_correct,HK_OT_legacy_axis_revert)
 _HANDLER=None
 
 def register():
@@ -2888,6 +2987,10 @@ def register():
         ('SURFACES','Surfaces / Regions','Generate a convex collision Part per surface region')],
         get=lambda ob:1 if ob.get('hk_fresh_geometry_mode','CONVEX')=='SURFACES' else 0,
         set=lambda ob,v:ob.__setitem__('hk_fresh_geometry_mode','SURFACES' if v else 'CONVEX'))
+    bpy.types.Object.hk_pro_part_pen_ui=FloatProperty(name='Max Penetration (m)',min=0.,precision=6,description='Native convex penetration limit in meters',get=_part_pen_get,set=_part_pen_set)
+    bpy.types.Object.hk_pro_region_pen_ui=FloatProperty(name='Max Penetration (m)',min=0.,precision=6,description='Used when Region exports as native convex; CompressedMesh has no such field',get=_region_pen_get,set=_region_pen_set)
+    if profiles.migrate_impulse_ui not in bpy.app.handlers.load_post:bpy.app.handlers.load_post.append(profiles.migrate_impulse_ui)
+    profiles.migrate_impulse_ui()
     bpy.types.Object.hk_pro_part_mass_ui=FloatProperty(name='Part Mass',min=0.0,precision=5,description='Independent Fracture Part mass in kg; 0 = automatic from density and hull volume',get=lambda ob:float(ob.get('hk_pro_part_mass',0.0)),set=lambda ob,v:ob.__setitem__('hk_pro_part_mass',float(v)))
     bpy.types.Object.hk_fresh_bone_slot=IntProperty(
         name='Driven Bone Index',description='0-based visual palette index; -1 = automatic; -2 = no visual binding (Pro native export)',
@@ -2960,6 +3063,7 @@ def register():
     body_colors.register()
 
 def unregister():
+    if profiles.migrate_impulse_ui in bpy.app.handlers.load_post:bpy.app.handlers.load_post.remove(profiles.migrate_impulse_ui)
     global _HANDLER
     from . import havok_part_colors
     from . import havok_region_editor
@@ -2975,6 +3079,6 @@ def unregister():
     for cls in reversed(_CLASSES):
         if getattr(cls, "is_registered", False):
             bpy.utils.unregister_class(cls)
-    for owner,keys in [(bpy.types.Object,('hk_keyframed_velocity','hk_piece_material_open','hk_body_material_open','hk_body_motion_open','hk_fresh_geometry_source','hk_pro_part_mass_ui','hk_fresh_bone_slot','hk_pro_region_bone_slot','hk_fracture_export_ui','hk_fracture_module_ui','hk_fracture_label_ui','hk_fresh_graph_mode','hk_fresh_graph_edges','hk_fresh_visual_path','hk_fresh_primitives_path','hk_game_active_body','hk_tag_page','hk_surface_choice','hk_linear_velocity','hk_angular_velocity','hk_spin_speed','hk_spin_phi','hk_spin_theta')),(bpy.types.Scene,('hk_v59_view_open','hk_v59_add_open','hk_tree_show','hk_editor_tab','hk_show_velocity','hk_velocity_scale','hk_hull_alpha','hk_overlay_xray','hk_color_by_body','hk_editor_advanced','hk_editor_material_open','hk_editor_motion_open'))]:
+    for owner,keys in [(bpy.types.Object,('hk_keyframed_velocity','hk_piece_material_open','hk_body_material_open','hk_body_motion_open','hk_fresh_geometry_source','hk_pro_part_mass_ui','hk_pro_part_pen_ui','hk_pro_region_pen_ui','hk_fresh_bone_slot','hk_pro_region_bone_slot','hk_fracture_export_ui','hk_fracture_module_ui','hk_fracture_label_ui','hk_fresh_graph_mode','hk_fresh_graph_edges','hk_fresh_visual_path','hk_fresh_primitives_path','hk_game_active_body','hk_tag_page','hk_surface_choice','hk_linear_velocity','hk_angular_velocity','hk_spin_speed','hk_spin_phi','hk_spin_theta')),(bpy.types.Scene,('hk_v59_view_open','hk_v59_add_open','hk_tree_show','hk_editor_tab','hk_show_velocity','hk_velocity_scale','hk_hull_alpha','hk_overlay_xray','hk_color_by_body','hk_editor_advanced','hk_editor_material_open','hk_editor_motion_open'))]:
         for k in keys:
             if hasattr(owner,k):delattr(owner,k)

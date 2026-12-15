@@ -286,12 +286,21 @@ def import_bytes(context, raw, source_path, *, logical_path='', collection=None,
             root['hk_v35_resource_layout'] = json.dumps(inventory_reader(rd), separators=(',', ':'))
             from .havok_module_editor import ensure_modules
             context.view_layer.update();ensure_modules(root);context.view_layer.update()
-            if root.get('hk_v37_rigid_resources') and not root.get('hk_v37_rigid_resources_destruction'):
+            if root.get('hk_v37_rigid_resources'):
                 from .havok_region_migration import migrate
                 try:migrate(root,context)
                 except Exception as exc:print('[Havok V93] Region source retained:',exc)
         except Exception as exc:
             root['hk_v35_resource_layout_error'] = str(exc)
+    if mode == 'PRO' and 'hk_v30_rigid_settings' in root:
+        try:
+            from .native_v28.blender_editable_import import convert
+            convert(root,context)
+        except Exception as exc:
+            # Unsupported resource types remain on their original importer.
+            # Never enable Fresh controls over a partially converted graph.
+            root['hk_v99_validation']='NOT CONVERTED: '+str(exc)
+            print('[Havok V100] Native import conversion incomplete:',exc)
     root['wot_havok_mesh_count']=data['meshes_total']
     root['wot_havok_section_count']=len(data['objects'])
     for x in context.selected_objects:x.select_set(False)

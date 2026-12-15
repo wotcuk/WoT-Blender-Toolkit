@@ -64,7 +64,7 @@ def _id(key):return '%d:%d'%key
 
 def _value(row,path):return row['$.'+path]['value']
 
-def collect(root,model=None):
+def collect(root,model=None,*,resolve_region_contacts=False):
     """Return live rows, logical profile assignments and pending edits.
     The result is an intermediate inventory, not native_asset_compiler input.
     Unknown native fields retain exact bits; UI fields are overlays, not copies.
@@ -130,7 +130,8 @@ def collect(root,model=None):
         if kind not in PROFILE_TYPES or type(num) is not int or num in numbers:raise ValueError('Invalid profile catalog identity')
         numbers.add(num)
         if p.get('deleted'):continue
-        values={k:root.get('hk43_%s_%s'%(num,k),v) for k,v in p['values'].items()}
+        from ..havok_profile_fields import field_native
+        values={k:field_native(k,root.get('hk43_%s_%s'%(num,k),v)) for k,v in p['values'].items()}
         base=p if 'item' in p else catalog.get(p.get('base'))
         ident=None;row=None
         if base and 'item' in base:
@@ -162,7 +163,14 @@ def collect(root,model=None):
                 warn('unresolved_profile',target=target,profile=chosen)
             n['links'][pk]=None if chosen=='NONE' else chosen
             if chosen!=implicit:warn('profile_assignment_pending',target=target,profile=chosen)
+    # Migrated rigid Surface export consumes the same Region contact selector
+    # as the UI. Resolve only a live, uniquely owned source region; never guess
+    # the owner from its name or a Blender material slot.
+    handled=set()
+    if resolve_region_contacts:
+        handled=_resolve_region_contacts(obs,links,catalog,profiles,nodes,model,warn)
     for target,chosen in links.items():
+        if target in handled:continue
         parts=target.split(':')
         if len(parts)!=4:raise ValueError('Invalid profile assignment key')
         pk,kind,i,e=parts
@@ -190,6 +198,61 @@ def collect(root,model=None):
                     d['current_bits']=field_bits(d,value);d['current_value']=value
     return {'nodes':nodes,'profiles':profiles,'changes':list(changes.values()),'pending':pending,
             'shapes':shapes,'surfaces':surfaces,'groups':groups,'export_ready':False}
+
+
+
+def _resolve_region_contacts(obs,links,catalog,profiles,nodes,model,warn):
+    """Map Region contact selection to its native Body (None = inherit).
+
+    Native direct compressed meshes have one Body contact material. Compound
+    subshapes with different requested profiles need a shape-tag codec, not a
+    silent Body-wide overwrite. Leave those edits unresolved.
+    """
+    from collections import defaultdict
+    owners=defaultdict(list);by_uuid=defaultdict(list);handled=set()
+    for ob in obs:
+        if not ob.get('wot_havok_surface_editor'):continue
+        uid=ob.get('hk_profile_object_uuid')
+        if uid:by_uuid[uid].append(ob)
+        rows=_json(ob,'hk_editor_section_owners','[]')
+        keys=list(dict.fromkeys(tuple(r['key'][:2]) for r in rows if r.get('key')))
+        fixed=ob.get('hk_v93_region_id')
+        if fixed is not None and len(keys)!=1:continue
+        for rid,key in ([(int(fixed),keys[0])] if fixed is not None else enumerate(keys,1)):
+            matches=[r for r in rows if tuple(r.get('key',[])[:2])==key]
+            ids={tuple(r['body'][:2]) if r.get('body') else None for r in matches}
+            if len(ids)!=1 or None in ids:continue
+            body=('BODY',*next(iter(ids)))
+            if body not in nodes:continue
+            target='CONTACT:EDITOR:%s:%d'%(uid,rid) if uid else None
+            owners[body].append((ob,target,key))
+    for body,regions in owners.items():
+        n=nodes[body];default=n['links'].get('CONTACT');requested=[];targets=[]
+        for ob,target,key in regions:
+            chosen=links.get(target,'NONE') if target else 'NONE'
+            if target in links:
+                uid=ob.get('hk_profile_object_uuid')
+                if len(by_uuid[uid])!=1:continue
+                if catalog.get(chosen,{}).get('deleted'):chosen='NONE'
+                if chosen!='NONE' and (chosen not in profiles or profiles[chosen]['kind']!='CONTACT'):
+                    warn('unresolved_profile',target=target,profile=chosen);handled.add(target);continue
+                targets.append(target)
+            requested.append(default if chosen=='NONE' else chosen)
+        if not targets:continue
+        # All represented regions must agree; if not, keep the explicit edits
+        # pending instead of changing unrelated geometry on the same Body.
+        if len(requested)!=len(regions) or len(set(requested))!=1:continue
+        chosen=requested[0]
+        if chosen!=default:
+            sid=n.get('shape');record=model['records'].get(sid)
+            if record is None or model['types'][record['type']]['name']!='hknpCompressedMeshShape':continue
+            if len(regions)!=1:continue
+            shape=native_row(model,(sid,0));data=shape.get('$.data',{}).get('value')
+            if regions[0][2]!=(data,0):continue
+            n['links']['CONTACT']=chosen
+            warn('profile_assignment_pending',target=targets[0],profile=chosen)
+        handled.update(targets)
+    return handled
 
 
 def compiler_profile(view,pid,*,model=None):

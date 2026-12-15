@@ -46,7 +46,7 @@ def _u32_as_blender_i32(value):
     return value if value <= 0x7FFFFFFF else value - 0x100000000
 
 
-def _reopen_editor(event_name, collection_name, editor_scope='EVENT', target_hirc_id=0):
+def _reopen_editor(event_name, collection_name, editor_scope='EVENT', target_hirc_id=0, resume_token=''):
     def cb():
         try:
             for win in bpy.context.window_manager.windows:
@@ -63,6 +63,7 @@ def _reopen_editor(event_name, collection_name, editor_scope='EVENT', target_hir
                             collection_name=collection_name,
                             editor_scope=editor_scope,
                             initial_audio_target_hirc_id=_u32_as_blender_i32(target_hirc_id),
+                            resume_token=resume_token,
                         )
                     return None
         except Exception:
@@ -119,6 +120,37 @@ class WOT_SOUND_OT_add_variant(bpy.types.Operator,ImportHelper):
             if self.reopen_editor: _reopen_editor(self.event_name,col.name,'EVENT',target_hirc_id)
             return {'FINISHED'}
         except Exception as exc: traceback.print_exc(); self.report({'ERROR'},str(exc)); return {'CANCELLED'}
+
+
+class WOT_SOUND_OT_replace_audio(bpy.types.Operator,ImportHelper):
+    bl_idname='wot_sound.replace_audio'; bl_label='Replace Audio (keep Sound)'
+    filter_glob:bpy.props.StringProperty(default='*.*',options={'HIDDEN'})
+    resume_token:bpy.props.StringProperty(default='',options={'HIDDEN'})
+
+    def _resume(self):
+        from .waveform_editor import _REPLACE_SESSIONS
+        session=_REPLACE_SESSIONS.get(self.resume_token)
+        if session:
+            _reopen_editor(session['event'],session['collection'],'EVENT',session['target'],self.resume_token)
+
+    def execute(self,context):
+        from .waveform_editor import _REPLACE_SESSIONS
+        from .media_replace import replace_record_audio
+        from .audio_convert import prepare_audio_source
+        session=_REPLACE_SESSIONS.get(self.resume_token)
+        if not session:return {'CANCELLED'}
+        try:
+            prepared=prepare_audio_source(self.filepath,allow_install=True)
+            replace_record_audio(session['record'],session['sid'],prepared)
+            self.report({'INFO'},'Audio replaced; APPLY to save. Sound and graph unchanged.')
+            result={'FINISHED'}
+        except Exception as exc:
+            self.report({'ERROR'},str(exc));result={'CANCELLED'}
+        self._resume()
+        return result
+
+    def cancel(self,context):
+        self._resume()
 
 
 class WOT_SOUND_OT_remove_variant(bpy.types.Operator):
@@ -351,7 +383,7 @@ class WOT_SOUND_OT_export_bank(bpy.types.Operator):
 
 
 CLASSES=(
-    WOT_SOUND_OT_import_event,WOT_SOUND_OT_import_direct,WOT_SOUND_OT_add_variant,WOT_SOUND_OT_remove_variant,WOT_SOUND_OT_make_editable,
+    WOT_SOUND_OT_import_event,WOT_SOUND_OT_import_direct,WOT_SOUND_OT_add_variant,WOT_SOUND_OT_replace_audio,WOT_SOUND_OT_remove_variant,WOT_SOUND_OT_make_editable,
     WOT_SOUND_OT_remove_project_event,WOT_SOUND_OT_edit_audio,WOT_SOUND_OT_edit_bank_graph,WOT_SOUND_OT_reset_audio_edit,WOT_SOUND_OT_preview_event,WOT_SOUND_OT_stop,
     WOT_SOUND_OT_install_decoder,WOT_SOUND_OT_install_converter,WOT_SOUND_OT_export_bank_file,WOT_SOUND_OT_export_bank,
 ) + HIRC_EDITOR_CLASSES

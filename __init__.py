@@ -301,42 +301,62 @@ def _wot_ui_game_path(context=None):
     except Exception:
         return ""
 
+# Blender's dynamic EnumProperty retains pointers to callback strings.
+# Keep every returned string alive even after tank/catalog caches are rebuilt.
+# Retain the pool on importlib.reload as well; never clear it on tank changes.
+if "_wot_enum_strings" not in globals():
+    _wot_enum_strings = {}
+
+
+def _wot_stable_enum(items):
+    return [tuple(_wot_enum_strings.setdefault(value, value)
+                  if isinstance(value, str) else value for value in item)
+            for item in items]
+
+
 def get_chassis_items(self, context):
+    context = context or bpy.context
     items = []
     game_path = _wot_ui_game_path(context)
-    nation = getattr(context.scene, "wot_selected_nation", "")
+    nation = getattr(getattr(context, "scene", None), "wot_selected_nation", "")
     for i, ch in enumerate(tank_xml_cache.get("chassis", [])):
         internal = ch.get('name', 'Unknown')
         visible = resolve_wot_vehicle_label(game_path, nation, internal, ch.get('loc_key', ''))
         items.append((str(i), f"Part {i} ({visible})", ""))
-    return items if items else [("0", "None", "")]
+    return _wot_stable_enum(items or [("0", "None", "")])
 
 def get_turret_items(self, context):
+    context = context or bpy.context
     items = []
     game_path = _wot_ui_game_path(context)
-    nation = getattr(context.scene, "wot_selected_nation", "")
+    nation = getattr(getattr(context, "scene", None), "wot_selected_nation", "")
     for i, tur in enumerate(tank_xml_cache.get("turrets", [])):
         internal = tur.get('name', 'Unknown')
         visible = resolve_wot_vehicle_label(game_path, nation, internal, tur.get('loc_key', ''))
         items.append((str(i), f"Part {i} ({visible})", ""))
-    return items if items else [("0", "None", "")]
+    return _wot_stable_enum(items or [("0", "None", "")])
 
 def get_gun_items(self, context):
+    context = context or bpy.context
     scn = context.scene
-    turret_idx = int(scn.wot_turret_index) if scn.wot_turret_index.isdigit() else 0
+    selected = str(getattr(scn, "wot_turret_index", "0") or "0")
+    turret_idx = int(selected) if selected.isdecimal() else 0
     items = []
     game_path = _wot_ui_game_path(context)
     nation = getattr(scn, "wot_selected_nation", "")
     turrets = tank_xml_cache.get("turrets", [])
-    if turrets and turret_idx < len(turrets):
+    if turrets:
+        if not 0 <= turret_idx < len(turrets):
+            turret_idx = 0
         guns = turrets[turret_idx].get("guns", [])
         for i, gun in enumerate(guns):
             internal = gun.get('name', 'Unknown')
             visible = resolve_wot_vehicle_label(game_path, nation, internal, gun.get('loc_key', ''))
             items.append((str(i), f"Part {i} ({visible})", ""))
-    return items if items else [("0", "None", "")]
+    return _wot_stable_enum(items or [("0", "None", "")])
 
 def get_dynamic_skins(self, context):
+    context = context or bpy.context
     game_path = _wot_ui_game_path(context)
     scn = context.scene
     nation = getattr(scn, "wot_selected_nation", "")
@@ -348,11 +368,11 @@ def get_dynamic_skins(self, context):
         pass
     skins = tank_xml_cache.get("skins", ["default"])
     labels = resolve_wot_skin_labels(game_path, nation, skins, tank_id)
-    return [(s, labels.get(s, s), "") for s in skins]
+    return _wot_stable_enum([(s, labels.get(s, s), "") for s in skins])
 
 def get_dynamic_lods(self, context):
     lods = tank_xml_cache.get("lods", ["lod0"])
-    return [(l, l, "") for l in lods]
+    return _wot_stable_enum([(l, l, "") for l in lods])
 
 def update_tank_parts(self, context):
     scn = context.scene
@@ -415,14 +435,6 @@ def analyze_tank_structure(self, context):
                 for skin_node in sets_node:
                     skin_name = skin_node.tag
                     tank_xml_cache["skins"].add(skin_name)
-                    try:
-                        scn.wot_chassis_index = "0"
-                        scn.wot_turret_index = "0"
-                        scn.wot_gun_index = "0"
-                        scn.wot_selected_skin = "default"
-                        scn.wot_selected_lod = "lod0"
-                    except Exception:
-                        pass
                     data["sets"][skin_name] = {
                         "undamaged": skin_node.findtext("undamaged", "").strip(),
                         "destroyed": skin_node.findtext("destroyed", "").strip(),
@@ -510,6 +522,16 @@ def analyze_tank_structure(self, context):
         
     tank_xml_cache["skins"] = sorted(list(tank_xml_cache["skins"]))
 
+    # Reset only after all variant lists have been constructed. Tanks without
+    # 3D skins must also get valid Chassis/Turret/Gun indices.
+    for prop, value in (("wot_chassis_index", "0"), ("wot_turret_index", "0"),
+                        ("wot_gun_index", "0"), ("wot_selected_skin", "default"),
+                        ("wot_selected_lod", "lod0")):
+        try:
+            setattr(scn, prop, value)
+        except (AttributeError, TypeError, ValueError):
+            pass
+
 def update_tank_list(self, context):
     scn = context.scene
     scn.wot_tank_list.clear() 
@@ -545,8 +567,7 @@ def update_tank_list(self, context):
     analyze_tank_structure(None, context)
 
 def get_dynamic_tiers(self, context):
-    if not cached_tiers: return [("NONE", "None", "")]
-    return cached_tiers
+    return _wot_stable_enum(cached_tiers or [("NONE", "None", "")])
 
 FIXED_NATIONS = ['china', 'czech', 'france', 'germany', 'italy', 'japan', 'poland', 'sweden', 'uk', 'usa', 'ussr']
 
@@ -568,7 +589,7 @@ def get_static_nations(self, context):
             icon_id = 0
             name_display = nat.capitalize() 
         items.append((nat, name_display, f"{nat.capitalize()}", icon_id, i))
-    return items
+    return _wot_stable_enum(items)
 
 def get_static_types(self, context):
     global custom_icons
@@ -588,7 +609,7 @@ def get_static_types(self, context):
             icon_id = 0
             name_display = v_desc
         items.append((v_id, name_display, v_desc, icon_id, i))
-    return items
+    return _wot_stable_enum(items)
 
 # --- PATH VALIDATION & PREFERENCES ---
 def update_game_path_pref(self, context):

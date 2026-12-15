@@ -45,7 +45,11 @@ def modules(module,boxes,palette):
     for i,bone in enumerate(palette):
         x=by[bone];key='b%d'%i;name=module if len(palette)==1 else bone
         if 'vertices' in x:
-            shape=dict(kind='Convex',mode='solid',vertices=x['vertices'],max_penetration=float(x.get('max_penetration',D['max_penetration'])),convex_radius=float(x.get('radius',0.)),density=1.,flags=D['convex_flags'])
+            # Region is the default native collision, not a convex approximation.
+            # Point-only legacy callers have no topology: reconstruct their hull.
+            from .native_v28.general_mass import region_geometry
+            vertices,faces=region_geometry(x['vertices'],x.get('faces'))
+            shape=dict(kind='CompressedMesh',vertices=vertices,faces=faces,tags=[65535]*len(faces),interior=[[0]*(len(f)-2) for f in faces],max_vertex_error=.001,max_penetration=float(x.get('max_penetration',D['max_penetration'])),convex_radius=float(x.get('radius',0.)),density=1.,mesh_mass_policy='solid_or_hull',mass_thickness=.001)
         else:  # V65 programmatic callers
             shape=dict(kind='Box',center=x['center'],half_extents=x['half_extents'],axes=x['axes'],max_penetration=D['max_penetration'],convex_radius=0.,density=1.)
         mt=int(x['motion_type']);mass=float(x['mass']);life=float(x.get('lifetime',0.))
@@ -55,6 +59,8 @@ def modules(module,boxes,palette):
             a['shapes'][key]=copy.deepcopy(shape)
             a['materials'][key]=profile(D['static_contact' if mt0==0 else 'dynamic_contact'],over)
             body=dict(D['static_body' if mt0==0 else 'dynamic_body'],name=name,shape=key,material=key,motionType=mt0,mass=-1 if mt0==0 else mass,body_flags=copy.deepcopy(D['body_flags']),motion=None)
+            from .havok_collision_overrides import validate_body
+            body.update(validate_body(x.get('body_collision',{})))
             if mt0:
                 body.update(motion=key,positionW=1,linearVelocity=list(x['linear']),angularVelocity=list(x['angular']));a['motions'][key]=profile(D['motion'],mover)
             a['bodies'][key]=body

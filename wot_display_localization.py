@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import gettext
 import os
+import re
+import unicodedata
 import zipfile
 from io import BytesIO
 from xml.etree import ElementTree as ET
@@ -95,6 +97,58 @@ def _translator(game_path, domain):
     return result
 
 
+# A localization key is not itself a display label. Do not restrict labels
+# to ASCII/Latin: the installed client can use any Unicode script.
+_KEY_PATTERN = re.compile(r"^#?[A-Za-z0-9_.-]+:.+$")
+
+
+def _looks_like_mojibake(value):
+    # Detect common UTF-8-as-Latin-1/Windows-1252 corruption only when an
+    # actual UTF-8 decoding of the suspicious bytes succeeds. Do not attempt
+    # to guess the original language or display a guessed repaired string.
+    for encoding in ("latin-1", "cp1252"):
+        for start, char in enumerate(value):
+            try:
+                first = char.encode(encoding)
+            except UnicodeError:
+                continue
+            if len(first) != 1:
+                continue
+            lead = first[0]
+            width = (2 if 0xC2 <= lead <= 0xDF else
+                     3 if 0xE0 <= lead <= 0xEF else
+                     4 if 0xF0 <= lead <= 0xF4 else 0)
+            if not width or start + width > len(value):
+                continue
+            fragment = value[start:start + width]
+            try:
+                fixed = fragment.encode(encoding).decode("utf-8", errors="strict")
+            except UnicodeError:
+                continue
+            if fixed != fragment:
+                return True
+    return False
+
+
+def _valid_display_label(value):
+    if not isinstance(value, str) or not value.strip():
+        return False
+    if "\ufffd" in value or _looks_like_mojibake(value):
+        return False
+    # Invalid controls, surrogates and private-use glyphs are not labels.
+    # Keep valid format characters such as ZWJ/ZWNJ used by some languages.
+    if any(unicodedata.category(c) in {"Cc", "Cs", "Co"} for c in value):
+        return False
+    if not any(not c.isspace() and unicodedata.category(c) not in {"Cf", "Mn", "Me"}
+               for c in value):
+        return False
+    if _KEY_PATTERN.fullmatch(value.strip()) and value.strip().startswith("#"):
+        return False
+    if re.fullmatch(r"[?\u25a1\u25a0]+", value.strip()):
+        return False
+    return True
+
+
 def resolve_key(game_path, localization_key, fallback=""):
     """Resolve a WoT ``#domain:msgid`` key using the installed client text.
 
@@ -122,15 +176,16 @@ def resolve_key(game_path, localization_key, fallback=""):
     cache_key = (root, domain, msgid)
     cached = _text_cache.get(cache_key)
     if cached is not None:
-        return cached if cached else (fallback or msgid)
+        return cached or fallback or msgid
 
     tr = _translator(game_path, domain)
     translated = ""
     if tr is not None:
         try:
             value = tr.gettext(msgid)
-            if value and value != msgid:
-                translated = value
+            if (_valid_display_label(value) and
+                    value.strip() not in (msgid, raw_key, "#" + raw_key)):
+                translated = value.strip()
         except Exception:
             translated = ""
 
@@ -142,6 +197,10 @@ def resolve_vehicle_label(game_path, nation, internal_name, localization_key="")
     """Resolve a vehicle/chassis/turret/gun label without changing its id."""
     internal_name = str(internal_name or "")
     key = str(localization_key or "").strip()
+    if key and not key.startswith("#") and not _KEY_PATTERN.fullmatch(key):
+        # Some XML definitions already contain a literal native userString.
+        # Keep it when it is real text; otherwise use the actual module ID.
+        return key if _valid_display_label(key) else internal_name
     if not key:
         key = vehicle_localization_key(nation, internal_name)
     return resolve_key(game_path, key, internal_name)

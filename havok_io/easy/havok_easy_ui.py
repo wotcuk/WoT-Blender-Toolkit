@@ -3,7 +3,7 @@ import json,math
 from pathlib import Path
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import BoolProperty,FloatProperty,FloatVectorProperty,EnumProperty,StringProperty,PointerProperty
+from bpy.props import BoolProperty,FloatProperty,FloatVectorProperty,EnumProperty,StringProperty,PointerProperty,IntProperty
 from bpy_extras.io_utils import ExportHelper
 from mathutils import Matrix,Vector
 from .havok_material_names import FRIENDLY_NAMES
@@ -198,6 +198,10 @@ def new_mesh(context,arm,name,old=None):
         ob.matrix_world=arm.matrix_world @ pose.matrix @ Matrix.Translation((0,length/2,0)) @ Matrix.Diagonal((length*.2,length*.5,length*.2,1.))
     return ob
 
+from .havok_profile_fields import impulse_ui,impulse_native
+def _impulse_get(p):return impulse_ui(p.get('max_contact_impulse',-1.0))
+def _impulse_set(p,v):p['max_contact_impulse']=float(v)
+
 class HK_PG_easy_box(bpy.types.PropertyGroup):
     motion_type: EnumProperty(name='Motion',items=[('2','Dynamic','Simulated rigid body'),('0','Static','Fixed collision'),('1','Keyframed','Velocity controlled')],default='2',update=redraw)
     mass: FloatProperty(name='Mass (kg)',default=1,min=.000001)
@@ -222,6 +226,12 @@ class HK_PG_easy_box(bpy.types.PropertyGroup):
     time_factor: FloatProperty(name='Time Factor',default=1,min=.000001)
     max_linear: FloatProperty(name='Max Linear Speed',default=200,min=.000001)
     max_angular: FloatProperty(name='Max Angular Speed',default=100,min=.000001)
+    custom_impulse: BoolProperty(name='Override contact impulse',default=False)
+    max_contact_impulse: FloatProperty(name='Max Contact Impulse (-1 Unlimited)',default=-1.,min=-1.,max=3.4028234663852886e38,soft_max=100000.,get=_impulse_get,set=_impulse_set)
+    clipped_impulse_fraction: FloatProperty(name='Clipped Impulse Fraction',default=1.,min=0.,max=1.)
+    custom_body_collision: BoolProperty(name='Override Body collision',default=False)
+    collision_control: IntProperty(name='Collision Control (native flags)',default=0,min=0,max=65535)
+    collision_look_ahead: FloatProperty(name='Collision Look-ahead Distance',default=0.,min=0.)
     advanced_motion: BoolProperty(name='Override motion limits',default=False)
 
 
@@ -291,18 +301,27 @@ def spec(context,arm):
         local=rest @ pose.inverted() @ arm.matrix_world.inverted() @ ob.matrix_world
         if ob.type=='MESH':
             evaluated=ob.evaluated_get(context.evaluated_depsgraph_get());mesh=evaluated.to_mesh()
-            try:vertices=[havok_xyz(local@v.co) for v in mesh.vertices]
+            try:
+                vertices=[havok_xyz(local@v.co) for v in mesh.vertices]
+                mesh.calc_loop_triangles()
+                flip=local.to_3x3().determinant()>0
+                faces=[list(t.vertices) for t in mesh.loop_triangles]
+                if flip:faces=[f[::-1] for f in faces]
             finally:evaluated.to_mesh_clear()
         else:
             # Old V65 Empty can export unchanged or be converted with Edit Mesh.
-            from .havok_primitives import CUBE_VERTICES
+            from .havok_primitives import CUBE_VERTICES,CUBE_FACES
             vertices=[havok_xyz(local@Vector(tuple(2*x for x in v))) for v in CUBE_VERTICES]
-        if len(vertices)<4:raise ValueError('Collision needs a solid convex mesh: '+ob.name)
+            faces=[list(f[::-1] if local.to_3x3().determinant()>0 else f) for f in CUBE_FACES]
+        if len(vertices)<3 or not faces:raise ValueError('Collision needs mesh faces: '+ob.name)
         p=ob.hk_easy;mt=int(p.motion_type)
         motion=dict(gravityFactor=p.gravity,linearDamping=p.linear_damping,angularDamping=p.angular_damping)
         if p.advanced_motion:motion.update(timeFactor=p.time_factor,maxLinearSpeed=p.max_linear,maxAngularSpeed=p.max_angular)
         destruction=dict(density=p.density,destructionRadius=p.destruction_radius,elasticity=p.elasticity,breakingStrength=p.breaking_strength,yieldStrength=p.yield_strength) if p.custom_destruction else {}
-        items.append(dict(bone=bn,vertices=vertices,radius=p.radius,max_penetration=p.penetration,motion_type=mt,mass=p.mass,linear=havok_xyz(p.linear),angular=havok_angular(p.angular),material=p.material,contact=dict(dynamicFriction=p.friction,staticFriction=p.friction,restitution=p.restitution) if p.custom_contact else {},motion=motion,destruction_material=p.destruction_material,destruction=destruction))
+        contact=dict(dynamicFriction=p.friction,staticFriction=p.friction,restitution=p.restitution) if p.custom_contact else {}
+        if p.custom_impulse:contact.update(maxContactImpulse=impulse_native(p.max_contact_impulse),fractionOfClippedImpulseToApply=p.clipped_impulse_fraction)
+        body_collision=dict(collisionCntrl=p.collision_control,collisionLookAheadDistance=p.collision_look_ahead) if p.custom_body_collision else {}
+        items.append(dict(body_collision=body_collision,bone=bn,vertices=vertices,faces=faces,radius=p.radius,max_penetration=p.penetration,motion_type=mt,mass=p.mass,linear=havok_xyz(p.linear),angular=havok_angular(p.angular),material=p.material,contact=contact,motion=motion,destruction_material=p.destruction_material,destruction=destruction))
     return items,palette
 
 def build(context,arm):
@@ -310,7 +329,8 @@ def build(context,arm):
     require()
     from .havok_easy_model import compile_easy
     items,palette=spec(context,arm);raw,report,_=compile_easy(arm.hk_easy_module,items,palette)
-    return raw,report,len(items)
+    from .havok_unified_export import _report_primitives
+    return raw,_report_primitives(report),len(items)
 
 class HK_OT_easy_pro(bpy.types.Operator):
     bl_idname='object.hk_easy_pro';bl_label='Open Full Pro Editor';bl_options={'REGISTER','UNDO'}
@@ -380,19 +400,32 @@ class HK_PT_easy(bpy.types.Panel):
             if ob.type!='MESH':box.label(text='V65 box: Edit Mesh converts to mesh',icon='INFO')
             if context.mode=='EDIT_MESH':box.label(text='Shift+A, Ctrl+R, E, G/R/S, X')
             else:box.operator('object.hk_easy_edit',icon='EDITMODE_HLT')
-            box.label(text='Geometry exports as one solid convex hull.')
+            box.label(text='Export recognizes native primitives automatically.')
             row=box.row();row.enabled=context.mode=='OBJECT';row.operator('object.hk_easy_delete',icon='TRASH')
             from . import havok_motion_handles as handles
             box=l.box();box.label(text='Initial Motion')
             sc=context.scene;box.prop(sc,'hk_show_velocity',text='Show Velocity / Spin (global)')
             if sc.hk_show_velocity:box.prop(sc,'hk_velocity_scale',text='Display Scale')
             if p.motion_type!='0':
-                for key in ('mass','linear','angular'):box.prop(p,key)
+                box.prop(p,'mass');box.prop(p,'penetration',text='Max Penetration (m)')
+                for key in ('linear','angular'):box.prop(p,key)
                 box.operator('object.hk_v68_reverse_spin',text='Reverse Spin',icon='ARROW_LEFTRIGHT')
                 handles.draw_controls(box,context)
-            else:box.label(text='Static body; edit motion type in Pro.',icon='INFO')
+            else:
+                box.label(text='Static body; edit motion type in Pro.',icon='INFO');box.prop(p,'penetration',text='Max Penetration (m)')
             box=l.box();box.label(text='Havok Material');box.prop(p,'material');box.prop(p,'custom_contact')
             if p.custom_contact:box.prop(p,'friction');box.prop(p,'restitution')
+            box.prop(p,'custom_impulse')
+            if p.custom_impulse:
+                box.prop(p,'max_contact_impulse');box.prop(p,'clipped_impulse_fraction')
+            box=l.box();box.label(text='Collision / Motion Limits')
+            box.prop(p,'custom_body_collision')
+            if p.custom_body_collision:
+                box.prop(p,'collision_control');box.prop(p,'collision_look_ahead')
+            box.prop(p,'advanced_motion')
+            if p.advanced_motion:
+                for field in ('time_factor','max_linear','max_angular'):box.prop(p,field)
+            box.label(text='Penetration applies to native convex primitives.',icon='INFO')
             box=l.box();box.label(text='Destruction Material / Break properties');box.prop(p,'custom_destruction')
             fields=box.column();fields.enabled=p.custom_destruction
             for key in ('density','destruction_radius','elasticity','breaking_strength','yield_strength'):fields.prop(p,key)
@@ -408,7 +441,7 @@ class HK_PT_easy_pro(bpy.types.Panel):
     def draw(self,context):
         l=self.layout;ob=collision_of(context.object)
         if ob:
-            p=ob.hk_easy;l.label(text='Advanced settings (same live mesh)');l.prop(p,'radius');l.prop(p,'penetration')
+            p=ob.hk_easy;l.label(text='Advanced settings (same live mesh)');l.prop(p,'radius')
             for field in ('motion_type','gravity','linear_damping','angular_damping','advanced_motion'):l.prop(p,field)
             if p.advanced_motion:
                 for field in ('time_factor','max_linear','max_angular'):l.prop(p,field)
@@ -441,6 +474,8 @@ class HK_PT_easy_native(bpy.types.Panel):
             if sc.hk_show_velocity:box.prop(sc,'hk_velocity_scale',text='Display Scale')
             from . import havok_motion_handles as handles
             if mt!=0:handles.draw_controls(box,context)
+            u.draw_fields(box,body,u.record(body),('collisionLookAheadDistance','collisionCntrl'))
+            if mt!=0:u.profiles.panel(l,root,body,'MOTION','Motion Profile')
             u.profiles.panel(l,root,body,'CONTACT','Contact Material')
             for c in body.children_recursive:
                 if c.get('hk_editor_kind')=='CONVEX' and c.type=='MESH':

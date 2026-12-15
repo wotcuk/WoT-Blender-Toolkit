@@ -231,7 +231,7 @@ def copy_profile(old_root,old,new_root,new,kind):
     p={'kind':kind,'number':n,'label_index':sum(x['kind']==kind for x in rows.values()),'name':profiles.profile_name(old_root,original) if original else kind.title(),'base':None,'values':vals}
     key='NEW_'+str(n);rows[key]=p;profiles.save(new_root,rows)
     new_root[profiles.name_key(p)]=p['name']
-    for field,value in vals.items():new_root[profiles.field_key(p,field)]=value
+    for field,value in vals.items():profiles.set_field(new_root,p,field,value)
     links=profiles.assignments(new_root);links[profiles.selection_key(new,kind)]=key
     new_root['hk_profile_links_v43']=json.dumps(links)
 

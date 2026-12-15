@@ -31,7 +31,8 @@ AKPROP_150 = {
   0x4B:'MidiTrackingRootNote',0x4C:'MidiPlayOnNoteType',0x4D:'MidiKeyRangeMin',0x4E:'MidiKeyRangeMax',0x4F:'MidiVelocityRangeMin',0x50:'MidiVelocityRangeMax',
   0x51:'MidiChannelMask',0x52:'MidiTempoSource',0x53:'MidiTargetNode',0x54:'Loop',0x55:'AttenuationID'
 }
-AKPROP_OBJECT_IDS = {0x55}
+AKPROP_OBJECT_IDS = {0x53,0x55}
+AKMODPROP_150 = dict(enumerate("Scope Envelope_StopPlayback Lfo_Depth Lfo_Attack Lfo_Frequency Lfo_Waveform Lfo_Smoothing Lfo_PWM Lfo_InitialPhase Lfo_Retrigger Envelope_AttackTime Envelope_AttackCurve Envelope_DecayTime Envelope_SustainLevel Envelope_SustainTime Envelope_ReleaseTime Envelope_TriggerOn Time_Duration Time_Loops Time_PlaybackRate Time_InitialDelay".split()))
 
 ACTION_KIND = {
   0x0100:'Stop',0x0200:'Pause',0x0300:'Resume',0x0400:'Play',0x0600:'Mute',0x0700:'Unmute',0x0800:'SetPitch',0x0900:'ResetPitch',
@@ -43,6 +44,10 @@ ACTION_KIND = {
 class ParseError(Exception): pass
 
 class R:
+    def __new__(cls,data,base=0):
+        writer=getattr(data,'_wwise_writer',None)
+        if writer is not None:return writer
+        return super().__new__(cls)
     def __init__(self, data: bytes, base: int=0):
         self.data=data; self.pos=0; self.base=base; self.fields=[]
     def left(self): return len(self.data)-self.pos
@@ -87,9 +92,10 @@ def parse_metadata(r:R):
         slots.append({'index':r.u8('metadata[%d].index'%i),'fx_id':r.u32('metadata[%d].id'%i,'fx'),'is_share_set':bool(r.u8('metadata[%d].share'%i))})
     return _field_result(r,st,'metadata',override_parent=bool(override),count=count,slots=slots)
 
-def _decode_union(raw:bytes, prop_id:int):
+def _decode_union(raw:bytes, prop_id:int, modulator=False):
     uv=struct.unpack('<I',raw)[0]; fv=struct.unpack('<f',raw)[0]
-    if prop_id in AKPROP_OBJECT_IDS: return {'encoding':'object_id','value':uv}
+    if not modulator and prop_id in AKPROP_OBJECT_IDS: return {'encoding':'object_id','value':uv}
+    if modulator and prop_id in (0,5): return {'encoding':'u32','value':uv}
     if math.isfinite(fv): return {'encoding':'float','value':fv,'raw_u32':uv}
     return {'encoding':'u32','value':uv}
 
@@ -98,13 +104,13 @@ def parse_prop_bundle(r:R,prefix='props',ranged=False,modulator=False):
     for i in range(count): ids.append(r.u8('%s[%d].id'%(prefix,i)))
     vals=[]
     for i,pid in enumerate(ids):
-        name=AKPROP_150.get(pid,'Prop_0x%02X'%pid)
+        name=(AKMODPROP_150 if modulator else AKPROP_150).get(pid,'Prop_0x%02X'%pid)
         if ranged:
             off=r.pos; a=r.bytes('%s[%d].min_raw'%(prefix,i),4); b=r.bytes('%s[%d].max_raw'%(prefix,i),4)
-            vals.append({'id':pid,'name':name,'min':_decode_union(a,pid),'max':_decode_union(b,pid),'offset':off})
+            vals.append({'id':pid,'name':name,'min':_decode_union(a,pid,modulator),'max':_decode_union(b,pid,modulator),'offset':off})
         else:
             off=r.pos; raw=r.bytes('%s[%d].raw'%(prefix,i),4)
-            vals.append({'id':pid,'name':name,'decoded':_decode_union(raw,pid),'offset':off})
+            vals.append({'id':pid,'name':name,'decoded':_decode_union(raw,pid,modulator),'offset':off})
     return _field_result(r,st,prefix,count=count,items=vals)
 
 def parse_positioning(r:R):

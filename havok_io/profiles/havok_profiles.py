@@ -13,14 +13,14 @@ MOTION_SLEEP_FIELDS=('deactivationSettings.maxDistSqrd','deactivationSettings.ma
                      'deactivationSettings.invBlockSize','deactivationSettings.numDeactivationFrequencyPasses')
 CONTACT_ENUM_FIELDS=('frictionCombinePolicy','restitutionCombinePolicy')
 FIELDS={'MOTION':set(dict(MOTION_FIELDS)),
-        'CONTACT':{'dynamicFriction','staticFriction','restitution',*CONTACT_ENUM_FIELDS},
+        'CONTACT':{'dynamicFriction','staticFriction','restitution','maxContactImpulse','fractionOfClippedImpulseToApply',*CONTACT_ENUM_FIELDS},
         'DESTRUCTION':{'density','destructionRadius','elasticity','breakingStrength','yieldStrength'}}
 DEFAULTS={'MOTION':{'gravityFactor':1.,'timeFactor':1.,'linearDamping':0.,'angularDamping':0.,'maxLinearSpeed':200.,'maxAngularSpeed':100.},'CONTACT':{'dynamicFriction':.5,'staticFriction':.5,'restitution':0.},'DESTRUCTION':{'density':500.,'destructionRadius':0.,'elasticity':200.,'breakingStrength':1.,'yieldStrength':0.}}
 # Take the extra defaults from the same native compiler defaults, not guesses.
 from pathlib import Path
 import json
 _native_defaults=json.loads((Path(__file__).parent.parent/'native_v28'/'authoring_defaults.json').read_text(encoding='utf8'))
-for _kind,_section,_fields in (('MOTION','motion',MOTION_SLEEP_FIELDS),('CONTACT','dynamic_contact',CONTACT_ENUM_FIELDS)):
+for _kind,_section,_fields in (('MOTION','motion',MOTION_SLEEP_FIELDS),('CONTACT','dynamic_contact',CONTACT_ENUM_FIELDS+('maxContactImpulse','fractionOfClippedImpulseToApply'))):
     DEFAULTS[_kind].update({k:_native_defaults[_section]['$.'+k] for k in _fields})
 INTEGER_FIELDS=frozenset(CONTACT_ENUM_FIELDS+('deactivationSettings.numDeactivationFrequencyPasses','fullCastSettings.maxIterations'))
 def pid(kind,item,element):return '%s_%d_%d'%(kind,item,element)

@@ -16,6 +16,8 @@ v1.27 reliable button action dispatch:
 - trim never changes playback rate
 """
 from __future__ import annotations
+import re
+import math
 
 import os
 import json
@@ -32,7 +34,7 @@ import blf
 import gpu
 from gpu_extras.batch import batch_for_shader
 
-from .audio_edit import edit_settings, waveform_envelope, bake_edited_audio
+from .audio_edit import edit_settings, variant_waveform_envelope, bake_variant_audio
 from .hirc_preview import render_preview_wav
 from .project import (load_project, save_project, variants_from_record, selected_variant_index, ensure_hirc_graph, propagate_hirc_graph, bank_graph_from_project, apply_bank_graph)
 from .hirc_graph import HIRC_TYPE_INFO, DIRECT_AUDIO_CONTAINER_TYPES, create_default_event_graph, create_preset_event_graph, EVENT_GRAPH_PRESETS, remove_graph_object, add_graph_object, default_object, default_node, remove_variant_sound, link_existing_sound_to_target
@@ -41,6 +43,8 @@ from .wwise_offline_core import fnv1_32
 from .prefab_bridge import ensure_editable_variants
 
 _ACTIVE_EDITOR = None
+# Transient handoff for Blender's file browser; never commit before APPLY.
+_REPLACE_SESSIONS = {}
 
 
 def shutdown_editor():
@@ -51,6 +55,7 @@ def shutdown_editor():
 
 
 _FONT = 0
+_UI_FONT_SCALE = 1.0
 _SHADER = None
 _VISIBLE_ROWS = 4
 _GREEN_MAX_RATIO = 0.970
@@ -79,6 +84,7 @@ def _fps(context):
 
 
 def _text(x, y, text, size=13, color=(0.88, 0.88, 0.88, 1.0)):
+    size=max(6.0,float(size)*_UI_FONT_SCALE)
     try:
         blf.size(_FONT, float(size))
     except TypeError:
@@ -89,6 +95,7 @@ def _text(x, y, text, size=13, color=(0.88, 0.88, 0.88, 1.0)):
 
 
 def _dims(text, size=13):
+    size=max(6.0,float(size)*_UI_FONT_SCALE)
     try:
         blf.size(_FONT, float(size))
     except TypeError:
@@ -126,6 +133,7 @@ def _fit_font_and_text(text, max_width, preferred=11, minimum=8):
 
 
 def _text_centered(x0, y0, x1, y1, text, size=13, color=(0.88, 0.88, 0.88, 1.0)):
+    text,size=_fit_font_and_text(text,max(0,x1-x0-6),size,min(8,size))
     tw, th = _dims(text, size)
     _text(x0 + ((x1 - x0) - tw) * 0.5, y0 + ((y1 - y0) - th) * 0.5 + 2.0, text, size, color)
 
@@ -191,9 +199,10 @@ def _max_green_target_for_duration(duration):
     return max(d * _GREEN_MAX_MULTIPLIER, d + 10.0, 10.0)
 
 
-def _state_from_variant(variant, bins=1100):
+def _state_from_variant(variant, bins=1100, source=None, env=None):
     v = dict(variant or {})
-    env = waveform_envelope(v, bins=bins)
+    pending = env is None
+    if pending: env = {'duration': 0.0, 'mins': [], 'maxs': []}
     duration = max(0.0, float(env.get('duration') or 0.0))
     e = edit_settings(v)
     trim_in = max(0.0, float(e.get('trim_in', 0.0) or 0.0))
@@ -215,17 +224,25 @@ def _state_from_variant(variant, bins=1100):
     axis_max = max(duration + silence_tail, trim_out * 1.05, 1.0)
     return {
         'variant': v,
+        'source': source,
+        'wave_pending': pending,
         'env': env,
         'duration': duration,
         'trim_in': trim_in,
         'trim_out': trim_out,
         'target_duration': max(0.0, target),
         'axis_max': axis_max,
+        'initial_timing': (trim_in, trim_out, max(0.0, target)),
     }
 
 
 def _settings_for_state(state):
     e = dict(edit_settings(state['variant']))
+    if state.get('wave_pending') or state.get('wave_error'):
+        return e
+    timing = tuple(float(state[k]) for k in ('trim_in','trim_out','target_duration'))
+    if timing == state.get('initial_timing'):
+        return e
     e['trim_in'] = max(0.0, float(state['trim_in']))
     e['trim_out'] = max(e['trim_in'], float(state['trim_out']))
     # Always persist the green size explicitly. It is independent from trim and
@@ -247,6 +264,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
     initial_audio_target_hirc_id: bpy.props.IntProperty(default=0,options={'HIDDEN'})
     root_object_name: bpy.props.StringProperty(default='',options={'HIDDEN'})
     emitter_uuid: bpy.props.StringProperty(default='',options={'HIDDEN'})
+    resume_token: bpy.props.StringProperty(default='',options={'HIDDEN'})
     start_tab: bpy.props.EnumProperty(items=(('AUDIO','Audio',''),('HIRC','HIRC Graph','')),default='HIRC',options={'HIDDEN'})
 
     _handler = None
@@ -347,7 +365,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         if owners:
             return str(owners[0])
         if self._is_bank_mode():
-            objs=self._graph_objects(); by_id={int(o.get('object_id',0))&0xffffffff:o for o in objs}
+            objs=self._graph_objects(); by_id=self._by_id()
             def reaches(root_id):
                 seen=set(); stack=[int(root_id)&0xffffffff]
                 while stack:
@@ -539,6 +557,8 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             # Give the preset picker the whole graph area, especially when the
             # floating editor is resized small. Its OK/BACK row stays below.
             graph_canvas=(px0+margin*0.65,py0+(104.0 if compact_h else 128.0),px1-margin*0.65,tab_y0-12.0)
+        elif self._graph_view=='INSPECTOR':
+            graph_canvas=(px0+margin*0.45,py0+(101.0 if compact_h else 126.0),px1-margin*0.45,tab_y0-8.0)
         else:
             graph_canvas=(px0+margin*0.65,py0+(118.0 if compact_h else 150.0),px1-margin*0.65,tab_y0-42.0)
         bx=px0+margin; by0=py0+(64.0 if compact_h else 84.0); by1=by0+(27.0 if compact_h else 34.0)
@@ -574,10 +594,29 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         }
 
     def _graph_objects(self):
-        return list((self._graph or {}).get('objects') or [])
+        return (self._graph or {}).get('objects') or []
+
+    def _draw_index(self):
+        # One index per frame. Never keep stale indices across graph edits.
+        self._frame_index={}; self._frame_parents={}; self._frame_memo={'by_id':{}}
+        for i,o in enumerate(self._graph_objects()):
+            oid=int(o.get('object_id',0))&0xffffffff
+            self._frame_index.setdefault(oid,(i,o));self._frame_memo['by_id'][oid]=o
+            self._frame_parents.setdefault(self._graph_parent_id(o),[]).append(oid)
+
+    def _by_id(self):
+        if getattr(self,'_frame_index',None) is not None:
+            if 'by_id' not in self._frame_memo:self._frame_memo['by_id']={k:v[1] for k,v in self._frame_index.items()}
+            return self._frame_memo['by_id']
+        return {int(o.get('object_id',0))&0xffffffff:o for o in self._graph_objects()}
+
+    def _child_ids(self,oid):
+        if getattr(self,'_frame_parents',None) is not None:return self._frame_parents.get(oid,[])
+        return [int(o.get('object_id',0))&0xffffffff for o in self._graph_objects() if self._graph_parent_id(o)==oid]
 
     def _graph_object_by_id(self, object_id):
         oid=int(object_id or 0) & 0xffffffff
+        if getattr(self,'_frame_index',None) is not None:return self._frame_index.get(oid,(-1,None))
         for i,o in enumerate(self._graph_objects()):
             if (int(o.get('object_id',0)) & 0xffffffff)==oid:
                 return i,o
@@ -643,6 +682,13 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         return owners
 
     def _bank_reference_signature(self):
+        memo=getattr(self,'_frame_memo',None)
+        if memo is not None and 'reference_signature' in memo:return memo['reference_signature']
+        result=self._bank_reference_signature_impl()
+        if memo is not None:memo['reference_signature']=result
+        return result
+
+    def _bank_reference_signature_impl(self):
         # Only link topology and display metadata affect this cache. Do not
         # stringify PCM/plugin blobs or rebuild bank-wide lists on every draw.
         return (id(getattr(self,'_action_bank_context',None)),self._is_bank_mode(),tuple(
@@ -754,7 +800,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         return int(n.get('parent_id',p.get('parent_id',0)) or 0) & 0xffffffff
 
     def _graph_logic_depth(self, obj):
-        logic_types={5,6,7,9,10,11,12,13,15}; by_id={int(o.get('object_id',0))&0xffffffff:o for o in self._graph_objects()}
+        logic_types={5,6,7,9,10,11,12,13,15}; by_id=self._by_id()
         depth=0; cur=obj; seen=set()
         while cur is not None and depth<4:
             oid=int(cur.get('object_id',0))&0xffffffff
@@ -766,7 +812,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         return depth
 
     def _graph_event_path_ids(self):
-        objs=self._graph_objects(); by_id={int(o.get('object_id',0))&0xffffffff:o for o in objs}; root=int((self._graph or {}).get('root_event_id',0) or 0)&0xffffffff
+        objs=self._graph_objects(); by_id=self._by_id(); root=int((self._graph or {}).get('root_event_id',0) or 0)&0xffffffff
         if not root:
             root=next((int(o.get('object_id',0))&0xffffffff for o in objs if int(o.get('type_id',0))==4),0)
         active=set(); stack=[root] if root else []
@@ -784,7 +830,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             else:
                 stack.extend(int(x)&0xffffffff for x in p.get('children') or [])
                 # Some decoded node families express children only by parent_id.
-                stack.extend(int(o.get('object_id',0))&0xffffffff for o in objs if self._graph_parent_id(o)==oid)
+                stack.extend(self._child_ids(oid))
         # Keep parent mixers for inheritance context, but DO NOT expand their
         # sibling children.  This is what removes the misleading giant branch.
         seed=list(active)
@@ -822,13 +868,22 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         return active
 
     def _graph_visible_object_ids(self):
-        if self._is_bank_mode() or self._graph_show_full:
-            return {int(o.get('object_id',0))&0xffffffff for o in self._graph_objects()}
-        return self._graph_event_path_ids()
+        memo=getattr(self,'_frame_memo',None)
+        if memo is not None and 'visible' in memo:return memo['visible']
+        result=set(self._by_id()) if self._is_bank_mode() or self._graph_show_full else self._graph_event_path_ids()
+        if memo is not None:memo['visible']=result
+        return result
 
     def _graph_related_sound_objects(self, obj):
+        memo=getattr(self,'_frame_memo',None); key=('related',id(obj))
+        if memo is not None and key in memo:return memo[key]
+        result=self._graph_related_sound_objects_impl(obj)
+        if memo is not None:memo[key]=result
+        return result
+
+    def _graph_related_sound_objects_impl(self, obj):
         if not obj: return []
-        objs=self._graph_objects(); by_id={int(o.get('object_id',0))&0xffffffff:o for o in objs}; tid=int(obj.get('type_id',0)); oid=int(obj.get('object_id',0))&0xffffffff
+        objs=self._graph_objects(); by_id=self._by_id(); tid=int(obj.get('type_id',0)); oid=int(obj.get('object_id',0))&0xffffffff
         if tid==2: return [obj]
         # Shared resources are reverse references, not topology parents. They can
         # be attached directly to a Sound *or* to one of its playback containers.
@@ -887,7 +942,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             else:
                 child_ids.extend(int(x)&0xffffffff for x in (cp.get('children') or []))
                 # Parent references are authoritative for many imported node families.
-                child_ids += [int(o.get('object_id',0))&0xffffffff for o in objs if self._graph_parent_id(o)==cid]
+                child_ids += self._child_ids(cid)
             for child_id in reversed(child_ids):
                 ch=by_id.get(child_id)
                 if ch is not None: stack.append(ch)
@@ -1013,11 +1068,11 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
 
     def _audio_visible_indices(self):
         if self._audio_filter_indices is not None:
-            valid=[]
+            valid=[]; seen=set()
             for i in self._audio_filter_indices:
                 try: ii=int(i)
                 except Exception: continue
-                if 0 <= ii < len(self._states or []) and ii not in valid: valid.append(ii)
+                if 0 <= ii < len(self._states or []) and ii not in seen: valid.append(ii);seen.add(ii)
             return valid
         if not self._audio_filter_media_ids and not self._audio_filter_sound_ids:
             return list(range(len(self._states or [])))
@@ -1035,6 +1090,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         if sid:
             _,o=self._graph_object_by_id(sid)
             if o is not None and int(o.get('type_id',0))==2: return o
+            return None
         for o in self._graph_objects():
             if int(o.get('type_id',0))==2 and (int((o.get('params') or {}).get('media_id',0) or 0)&0xffffffff)==mid:
                 return o
@@ -1169,7 +1225,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         chosen['sound_name']=self._sound_display_name(sound)
         try:
             bins=max(700,min(1400,int(self._window_region.width*1.2))) if self._window_region is not None else 1000
-            self._states.append(_state_from_variant(chosen,bins=bins))
+            self._states.append(_state_from_variant(chosen,bins=bins,source=rec.get('source')))
             return len(self._states)-1
         except Exception:
             traceback.print_exc()
@@ -1392,7 +1448,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         self._mark_graph_object_edited(obj)
 
     def _graph_edges(self):
-        objs=self._graph_objects(); by_id={int(o.get('object_id',0))&0xffffffff:o for o in objs}; valid=set(by_id); edges=[]; seen=set()
+        objs=self._graph_objects(); by_id=self._by_id(); valid=set(by_id); edges=[]; seen=set()
         def add(a,b,kind):
             a=int(a or 0)&0xffffffff; b=int(b or 0)&0xffffffff
             if not a or not b or a not in valid or b not in valid or a==b: return
@@ -1466,9 +1522,10 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
     def _graph_direct_sound_objects(self, obj):
         if not obj: return []
         oid=int(obj.get('object_id',0) or 0)&0xffffffff; p=obj.get('params') or {}
-        direct_ids={int(x)&0xffffffff for x in (p.get('children') or [])}
+        direct_ids={int(x)&0xffffffff for x in (p.get('children') or [])}|set(self._child_ids(oid))
         out=[]; seen=set()
-        for candidate in self._graph_objects():
+        for candidate in (self._by_id().get(cid) for cid in direct_ids):
+            if candidate is None:continue
             if int(candidate.get('type_id',0))!=2: continue
             sid=int(candidate.get('object_id',0) or 0)&0xffffffff
             if sid in direct_ids or self._graph_parent_id(candidate)==oid:
@@ -1517,8 +1574,8 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                 _rect(chip_x+n*15,chip_y,chip_x+10+n*15,chip_y+8,(0.27,0.53,0.70,0.90))
             if count>7: _text(chip_x+108,chip_y-1,'+%d'%(count-7),9,(0.62,0.72,0.80,1.0))
         else:
-            if obj.get('source_payload_hex') and not obj.get('rebuild_from_controls'): _text(x0+10,y0+10,'Imported',9,(0.56,0.63,0.70,1.0))
-            elif obj.get('source_payload_hex'): _text(x0+10,y0+10,'Edited',9,(0.93,0.70,0.26,1.0))
+            if obj.get('source_payload_hex') and not obj.get('codec') and not obj.get('rebuild_from_controls'): _text(x0+10,y0+10,'Imported',9,(0.56,0.63,0.70,1.0))
+            elif obj.get('source_payload_hex') and not obj.get('codec'): _text(x0+10,y0+10,'Edited',9,(0.93,0.70,0.26,1.0))
         tag='HIRC %02d' % tid; tw,_=_dims(tag,8); _text(x1-tw-9,y0+10,tag,8,(0.43,0.50,0.58,1.0))
 
     def _draw_graph_canvas(self, context, g):
@@ -1701,7 +1758,13 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         # means discard, not merely restore the visible object.
         self._graph_edit_backup=copy.deepcopy(self._graph)
         self._graph_dirty_before_edit=bool(self._graph_dirty)
-        self._graph_view='INSPECTOR'; self._graph_inspector_scroll=0; self._graph_text_control=None; self._graph_drag_control=None
+        self._logic_bank_id=int(getattr(self,'_entry_bank_id',0))
+        if obj.get('codec') is not None and obj.get('params')!=obj.get('control_baseline'):
+            try:self._refresh_logic_codec(obj)
+            except Exception as exc:self.report({'WARNING'},'Schema sync: %s'%exc)
+        from .editor_tools.curves.ui import reset
+        reset(self)
+        self._logic_page=None; self._logic_point=0; self._logic_selection=set(); self._curve_transform=None; self._logic_row=0; self._logic_array=0; self._advanced_expanded=False; self._graph_view='INSPECTOR'; self._graph_inspector_scroll=0; self._graph_text_control=None; self._graph_drag_control=None
         return True
 
     def _discard_graph_inspector(self):
@@ -1719,13 +1782,13 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         self._graph_edit_backup=None; self._graph_edit_index=-1; self._graph_text_control=None; self._graph_text_buffer=''; self._graph_drag_control=None; self._graph_view='CANVAS'
         return True
 
-    def _mark_graph_object_edited(self, obj):
+    def _mark_graph_object_edited(self, obj, rebuild_links=False):
         if obj is not None and obj.get('source_payload_hex'):
             obj['rebuild_from_controls']=True
         if self._graph is not None:
             self._graph['auto_topology']=False
         self._graph_dirty=True
-        self._rebuild_graph_parent_links()
+        if rebuild_links: self._rebuild_graph_parent_links()
 
     def _rebuild_graph_parent_links(self):
         objs=(self._graph or {}).get('objects') or []; parent_map={}
@@ -1747,23 +1810,27 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                 visible=[]
                 for cid in parent_map.get(oid,[]):
                     if cid and cid not in visible: visible.append(cid)
-                children=external+visible
+                children=[cid for cid in old_children if cid in external or cid in visible]+[cid for cid in visible if cid not in old_children]
                 if children != old_children:
                     xp['children']=children
                     if x.get('source_payload_hex'): x['rebuild_from_controls']=True
                 else:
                     xp['children']=old_children
-                if tid==5:
+                if tid==6 and children!=old_children:
+                    removed=set(old_children)-set(children)
+                    for pkg in xp.get('packages',[]):pkg['node_ids']=[n for n in pkg.get('node_ids',[]) if n not in removed]
+                    xp['switch_params']=[q for q in xp.get('switch_params',[]) if q.get('node_id') not in removed]
+                if tid==5 and children != old_children:
                     old_playlist=[dict(q) for q in (xp.get('playlist') or [])]
                     oldw={int(q.get('play_id',0))&0xffffffff:int(q.get('weight',50000)) for q in old_playlist}
                     external_rows=[q for q in old_playlist if (int(q.get('play_id',0))&0xffffffff) in external]
-                    playlist=external_rows+[{'play_id':cid,'weight':oldw.get(cid,50000)} for cid in visible]
+                    playlist=[q for q in old_playlist if int(q.get('play_id',0)) in children]+[{'play_id':cid,'weight':oldw.get(cid,50000)} for cid in children if cid not in oldw]
                     if playlist != old_playlist:
                         xp['playlist']=playlist
                         if x.get('source_payload_hex'): x['rebuild_from_controls']=True
                     else:
                         xp['playlist']=old_playlist
-                    xp['using_weight']=bool(xp['playlist'])
+                    if playlist != old_playlist: xp['avoid_repeat']=min(int(xp.get('avoid_repeat',0)),max(0,len(children)-1))
 
     def _action_owner_event(self, action_id):
         aid=int(action_id or 0)&0xffffffff
@@ -1800,20 +1867,107 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         p=obj.setdefault('params',{})
         vals={k:self._attenuation_get(obj,k) for k in ('atten_mid','atten_max','atten_mid_gain','atten_end_gain','cone_inside','cone_outside','cone_volume')}
         vals[key]=float(value); vals['atten_mid']=max(0.0,min(vals['atten_mid'],vals['atten_max'])); vals['atten_max']=max(vals['atten_mid'],vals['atten_max'])
-        p['curves']=[{'scaling':2,'points':[{'from':0.0,'to':0.0,'interp':4},{'from':vals['atten_mid'],'to':vals['atten_mid_gain'],'interp':4},{'from':vals['atten_max'],'to':vals['atten_end_gain'],'interp':4}]}]
-        p['curve_to_use']=[0,0,0]+[-1]*16; p['height_spread']=True
-        c=p.setdefault('cone',{}); c['inside_angle']=vals['cone_inside']; c['outside_angle']=vals['cone_outside']; c['outside_volume']=vals['cone_volume']; c.setdefault('lpf',0.0); c.setdefault('hpf',0.0)
+        if key.startswith('atten_'):
+            curves=p.setdefault('curves',[])
+            if not curves:curves.append({'scaling':2,'points':[{'from':0.,'to':0.,'interp':4},{'from':120.,'to':-1.,'interp':4}]})
+            pts=curves[0].setdefault('points',[])
+            if not pts:pts.extend([{'from':0.,'to':0.,'interp':4},{'from':120.,'to':-1.,'interp':4}])
+            index=min(1,len(pts)-1) if key in ('atten_mid','atten_mid_gain') else len(pts)-1
+            axis='from' if key in ('atten_mid','atten_max') else 'to'
+            val=vals[key]
+            if axis=='from':
+                if index:val=max(val,pts[index-1]['from'])
+                if index+1<len(pts):val=min(val,pts[index+1]['from'])
+            pts[index][axis]=val
+        else:
+            c=p.setdefault('cone',{});mapping={'cone_inside':'inside_angle','cone_outside':'outside_angle','cone_volume':'outside_volume'};c[mapping[key]]=vals[key]
 
     def _field_value(self, obj, field):
         special=field.get('special')
+        if special in {'playlist_child','switch_group_name','switch_new_name','switch_alias','switch_default'}:
+            from .editor_tools.switch_mapping import ui as sw
+            if special=='playlist_child':return getattr(self,'_playlist_add_id',0)
+            if special=='switch_new_name':return getattr(self,'_switch_new_name','')
+            v=obj['codec']['values'];sid=getattr(self,'_switch_selected',None)
+            if special=='switch_group_name':return (obj.get('editor_names') or {}).get('group:'+str(v['switch.group_id']),str(v['switch.group_id']) if v['switch.group_id'] else '')
+            if special=='switch_alias':return sw.alias(obj,sid,next((i for i,(k,_) in enumerate(sw.packages(v)) if k==sid),0))
+            return sid==v['switch.default']
         if special=='owner_event': return self._action_owner_event(obj.get('object_id',0))
         if special=='prefab_emitter_volume': return self._prefab_emitter_volume()
         if special and special.startswith('atten_') or special in {'cone_inside','cone_outside','cone_volume'}:
             return self._attenuation_get(obj,special)
-        return self._path_get(obj,field.get('path',()),field.get('default'))
+        value=self._path_get(obj,field.get('path',()),field.get('default'))
+        if field.get('bitmask'):return bool(int(value or 0)&field['bitmask'])
+        if field.get('raw_mask') is not None:return int(value or 0)&field['raw_mask']
+        return value
 
     def _set_field_value(self, obj, field, value):
         special=field.get('special')
+        path=tuple(field.get('path',()))
+        if field.get('bitmask'):
+            mask=int(field['bitmask']);old=int(self._path_get(obj,path,0));value=(old&~mask)|(mask if value else 0)
+        elif field.get('raw_mask') is not None:
+            mask=int(field['raw_mask']);old=int(self._path_get(obj,path,0));value=(old&~mask)|(int(value)&mask)
+        elif field.get('integer_bool'):value=int(bool(value))
+        if field.get('nonnegative') and int(value)<0:raise ValueError('Value must be nonnegative')
+        if special in {'playlist_child','switch_group_name','switch_new_name','switch_alias','switch_default'}:
+            from .editor_tools.switch_mapping import ui as sw
+            if special=='playlist_child':self._playlist_add_id=int(value);return
+            if special=='switch_new_name':self._switch_new_name=str(value);return
+            v=copy.deepcopy(obj['codec']['values']);sid=getattr(self,'_switch_selected',None)
+            if special=='switch_alias':
+                if sid is not None:obj.setdefault('editor_names',{})['switch:'+str(sid)]=str(value);self._graph_dirty=True
+                return
+            if special=='switch_group_name':
+                gid=sw.sid_for_name(str(value)) if str(value).strip() else 0;v['switch.group_id']=gid;sw.commit(self,obj,v);obj.setdefault('editor_names',{})['group:'+str(gid)]=str(value);return
+            v['switch.default']=int(sid) if value and sid is not None else 0;sw.commit(self,obj,v);return
+        if path and path[0]=='codec':
+            if getattr(self,'_logic_page',None) and self._logic_page[0]=='table' and len(path)>2 and path[-2]=='values' and str(path[-1]).startswith('state.'):
+                from .editor_tools.tables.model import state_id_edit
+                updated=state_id_edit(self._path_get(obj,path[:-1],{}),path[-1],value)
+                if updated is not None:return self._set_field_value(obj,{'path':path[:-1]},updated)
+            if getattr(self,'_logic_page',None) and self._logic_page[0]=='timeline':
+                from .editor_tools.timeline.ui import edit_numeric
+                if edit_numeric(self,obj,path,value):return
+            from .codec_model import serialize_spec, spec_from_object
+            from .wwise_offline_core import HircObject
+            from .v150_full import decode_hirc
+            from .codec_model import compact
+            candidate=copy.deepcopy(obj)
+            tid=int(obj['type_id']); oid=int(obj['object_id'])
+            bid=int(getattr(self,'_logic_bank_id',0))
+            candidate['codec']=compact(decode_hirc(tid,serialize_spec(candidate,bid),oid))
+            candidate['control_baseline']=copy.deepcopy(candidate.get('params',{}))
+            self._path_set(candidate,path,value)
+            if len(path)>2 and str(path[-1]).endswith(('.from','.to','.interp','.interpolation')):
+                from .editor_tools import curves as cv
+                vals=self._path_get(candidate,path[:-1],{})
+                for c in cv.discover(vals,path[:-1]):
+                    if str(path[-1]).startswith(c['prefix']+'.'):
+                        cv.replace_points(vals,c,cv.points(vals,c))
+            if len(path)>2 and path[-2]=='values':
+                self._path_get(candidate,path[:-1],{}).pop(str(path[-1])+'.encoding',None)
+            if path==('codec',):
+                if not isinstance(value,dict):raise ValueError('Expected schema object')
+                if int(value.get('type_id',-1))!=tid:raise ValueError('Schema HIRC type must match the selected object')
+                if not isinstance(value.get('values'),dict):raise ValueError('Invalid schema values')
+            candidate['codec']['type_id']=tid; candidate['codec']['object_id']=oid
+            raw=serialize_spec(candidate,bid)
+            refreshed=spec_from_object(None,HircObject(tid,oid,raw,int(obj.get('source_ordinal',0))))
+            if path==('codec',):
+                from .editor_tools.schema import check
+                check(candidate['codec'],refreshed['codec'])
+                # Graph links are edited by Tree/IN/OUT, not by an inconsistent one-node paste.
+                old_params=obj.get('params',{});new_params=refreshed['params']
+                for key in ('children','actions'):
+                    if old_params.get(key)!=new_params.get(key):raise ValueError('Change %s through Tree links before pasting schema'%key)
+                for key in (('node','parent_id'),('parent_id',)):
+                    if self._path_get(old_params,key)!=self._path_get(new_params,key):raise ValueError('Change parent through Tree before pasting schema')
+            for k in ('codec','params','control_baseline'): obj[k]=refreshed[k]
+            obj['rebuild_from_controls']=True; self._graph_dirty=True
+            if getattr(self,'_graph',None) is not None:self._graph['auto_topology']=False
+            return
+        before=copy.deepcopy(obj)
         if self._is_bank_mode() and int((obj or {}).get('type_id',0)) == 4 and tuple(field.get('path',())) == ('name',):
             self._rename_bank_event(obj,value)
             return
@@ -1848,7 +2002,25 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             rid=int(value or 0)&0xffffffff
             if rid and self._bank_action_catalog().get(rid): refs[key]=rid
             else: refs.pop(key,None)
-        self._mark_graph_object_edited(obj)
+        if path and path[0]=='codec':
+            if len(path)>2 and path[1]=='values': obj['codec']['values'].pop(str(path[-1])+'.encoding',None)
+            obj['rebuild_from_controls']=True; self._graph_dirty=True
+            return
+        # Materialize the effective encoded fields immediately; JSON is not an independent override.
+        # Do not force a legacy rebuild for opaque/unsupported records.
+        if obj.get('codec') is not None or not obj.get('source_payload_hex'):
+            try:
+                raw=self._refresh_logic_codec(obj)
+                # For real binary parameters, require the requested UI value to survive serialization.
+                if path and path[0]=='params':
+                    from .codec_model import spec_from_object
+                    from .wwise_offline_core import HircObject
+                    proj=spec_from_object(None,HircObject(int(obj['type_id']),int(obj['object_id']),raw,0))
+                    sentinel=object();actual=self._path_get(proj,path,sentinel)
+                    if actual is sentinel or (actual!=value and not (isinstance(actual,(int,float)) and isinstance(value,(int,float)) and math.isclose(actual,value,rel_tol=1e-6,abs_tol=1e-7))):raise ValueError('Parameter is not representable in the current HIRC configuration')
+            except Exception as exc:
+                obj.clear();obj.update(before);self.report({'WARNING'},'Edit rejected: %s'%exc);return False
+        self._mark_graph_object_edited(obj, rebuild_links=path in {('params','node','parent_id'),('params','parent_id')})
 
     def _graph_inspector_fields(self, obj):
         if obj is None: return []
@@ -1868,11 +2040,13 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                 {'kind':'slider','label':'Max Instances','path':('params','node','max_instances'),'min':0,'max':128,'integer':True,'format':'%d'},
                 {'kind':'section','label':'3D / Routing'},
                 {'kind':'toggle','label':'3D Positioning','path':('params','node','positioning_3d')},
-                {'kind':'cycle','label':'Spatialization','path':('params','node','spatialization_mode'),'options':[(0,'None'),(1,'Position'),(2,'Orientation'),(3,'Full')]},
+                {'kind':'cycle','label':'Spatialization','path':('params','node','spatialization_mode'),'options':[(0,'None'),(1,'Position'),(2,'Position + Orientation'),(3,'Mode 3 (raw)')]},
                 {'kind':'cycle','label':'Parent','path':('params','node','parent_id'),'options':self._graph_object_options(types={5,6,7,9},include_none=True,exclude_id=oid)},
                 {'kind':'cycle','label':'Output Bus','path':('params','node','output_bus_id'),'options':self._bank_reference_options({8,18},(p.get('node') or {}).get('output_bus_id',0))},
                 {'kind':'cycle','label':'Attenuation','path':('params','node','attenuation_id'),'options':self._bank_reference_options({14},(p.get('node') or {}).get('attenuation_id',0))},
             ]
+        if tid in (2,5,6,7,9) and p.get('node',{}).get('positioning_3d'):
+            fields += [{'kind':'section','label':'Position / voice behavior'}, {'kind':'toggle','label':'Hold emitter','path':('params','node','hold_emitter')},{'kind':'toggle','label':'Hold listener','path':('params','node','hold_listener')},{'kind':'toggle','label':'Diffraction','path':('params','node','diffraction')}]
         if tid==2:
             fields += [
                 {'kind':'section','label':'Audio Source'},
@@ -1889,6 +2063,11 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                 ({'kind':'cycle','label':'Scope','path':('params','scope'),'options':[(3,'Game Object'),(2,'Global')]+([(int(p.get('scope',3)), 'Existing scope %d'%int(p.get('scope',3)))] if int(p.get('scope',3)) not in (2,3) else [])} if kind in {'STOP','PAUSE','RESUME'} else {'kind':'slider','label':'Scope','path':('params','scope'),'min':0,'max':255,'integer':True,'format':'%d'}),
                 {'kind':'slider','label':'Fade Curve','path':('params','fade_curve_bits'),'min':0,'max':15,'integer':True,'format':'%d'},
             ]
+            if kind in {'PAUSE','RESUME'}:
+                for mask,label in ((1,'Include pending Resume' if kind=='PAUSE' else 'Master Resume'),(2,'Apply to State transitions'),(4,'Apply to Dynamic Sequence')):
+                    fields.append({'kind':'toggle','label':label,'path':('params','specific_flags'),'bitmask':mask})
+                if int(p.get('specific_flags',0)) & ~7:fields.append({'kind':'text','label':'Action flags (unmapped bits)','path':('params','specific_flags'),'parse':'int_auto','display':'hex','raw_mask':248})
+            elif kind=='STOP':fields.append({'kind':'text','label':'Stop flags','path':('params','specific_flags'),'parse':'int_auto','display':'hex'})
             if kind in {'SET_VOLUME','SET_PITCH','SET_LPF','SET_HPF'}:
                 fields.append({'kind':'slider','label':'Value','path':('params','value_base'),'min':-100.0,'max':100.0,'format':'%.2f'})
             elif kind=='SET_STATE':
@@ -1907,7 +2086,6 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         elif tid==5:
             fields += [
                 {'kind':'section','label':'Random / Sequence Playback'},
-                {'kind':'cycle','label':'Playback Mode','path':('params','mode'),'options':[(0,'Random'),(1,'Sequence')]},
                 {'kind':'slider','label':'Loop Count','path':('params','loop_count'),'min':0,'max':64,'integer':True,'format':'%d'},
                 {'kind':'slider','label':'Avoid Repeat','path':('params','avoid_repeat'),'min':0,'max':16,'integer':True,'format':'%d'},
                 {'kind':'slider','label':'Transition','path':('params','transition_time'),'min':0.0,'max':5000.0,'format':'%.0f ms'},
@@ -1917,8 +2095,6 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         elif tid==6:
             fields += [
                 {'kind':'section','label':'Switch Routing'},
-                {'kind':'text','label':'Switch / State Group','path':('params','group_id'),'parse':'named_id'},
-                {'kind':'text','label':'Default Switch','path':('params','default_switch'),'parse':'named_id'},
                 {'kind':'info','label':'Children','text':'%d child node(s) linked by Parent.'%len(p.get('children') or [])},
             ]
         elif tid in (8,18):
@@ -1938,16 +2114,13 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                 {'kind':'cycle','label':'Parent','path':('params','parent_id'),'options':self._graph_object_options(types={10,12,13},include_none=True,exclude_id=oid)},
                 {'kind':'cycle','label':'Primary Child','path':('params','children',0),'options':self._graph_object_options(include_none=True,exclude_id=oid),'ensure_child_list':True},
             ]
-            if tid==11: fields.append({'kind':'text','label':'Media ID','path':('params','media_id'),'parse':'int_auto'})
+            if tid==11: fields.append({'kind':'info','label':'Media / clips','text':'Edit in Music Timeline'})
             fields.append({'kind':'info','label':'Schema','text':'Serialized with the solved WoT v150 music schema.'})
         elif tid==14:
             p.setdefault('cone_enabled',False)
             fields += [
                 {'kind':'section','label':'Distance Attenuation'},
-                {'kind':'slider','label':'Mid Distance','special':'atten_mid','min':0.0,'max':500.0,'format':'%.1f m'},
-                {'kind':'slider','label':'Max Distance','special':'atten_max','min':0.1,'max':1000.0,'format':'%.1f m'},
-                {'kind':'slider','label':'Mid Gain','special':'atten_mid_gain','min':-96.0,'max':12.0,'format':'%.1f dB'},
-                {'kind':'slider','label':'End Gain','special':'atten_end_gain','min':-96.0,'max':12.0,'format':'%.1f dB'},
+                {'kind':'info','label':'Distance curves','text':'Edit Graph under Logic'} ,
                 {'kind':'section','label':'Cone'},
                 {'kind':'toggle','label':'Enable Cone','path':('params','cone_enabled')},
             ]
@@ -1963,23 +2136,190 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             fields += [
                 {'kind':'section','label':'Plugin'},
                 {'kind':'text','label':'Plugin ID','path':('params','plugin_id'),'parse':'int_auto','display':'hex'},
-                {'kind':'text','label':'Plugin Parameters','path':('params','plugin_param_hex'),'parse':'hexbytes'},
+                ({'kind':'info','label':'Plugin Parameters','text':'Edit in Logic / Plugin parameters'} if any(p.get('decoded',{}).get('complete') for p in (obj.get('codec') or {}).get('plugins',{}).values()) else {'kind':'text','label':'Plugin Parameters','path':('params','plugin_param_hex'),'parse':'hexbytes'}),
                 {'kind':'info','label':'Advanced','text':'Media, RTPC, State and FX slot bundles remain attached to this graph object.'},
             ]
         elif tid in (19,20,22):
             vals=p.setdefault('properties',[])
             fields += [{'kind':'section','label':'Modulator Parameters'}]
-            for i,v in enumerate(vals[:8]):
-                fields.append({'kind':'slider','label':'Parameter ID %d'%int(v.get('id',i)),'path':('params','properties',i,'value'),'min':-1000.0,'max':1000.0,'format':'%.3f'})
+            from .wwise_v150_semantics import AKMODPROP_150
+            for i,v in enumerate(vals):
+                pid=int(v.get('id',i)); value=v.get('value',0.0)
+                fields.append({'kind':'text','label':AKMODPROP_150.get(pid,'Parameter %d'%pid).replace('_',' '),'path':('params','properties',i,'value'),'parse':'integer_value' if pid in (0,5) or isinstance(value,int) else 'float_value'})
             if not vals: fields.append({'kind':'info','label':'Parameters','text':'No scalar parameters in this imported/new object.'})
             fields.append({'kind':'info','label':'Advanced','text':'RTPC and ranged bundles remain attached to the modulator.'})
         links=self._external_control_links().get(oid,[])
         if links:
             fields.append({'kind':'section','label':'Cross-Event connections'})
             fields.extend({'kind':'info','label':direction+' / Bank','text':label} for direction,label in links)
+        from .editor_tools import inspector as tools
+        # The regular UI remains the primary editor. Materialize a schema only
+        # for new objects, never reset an imported record on redraw.
+        if obj.get('codec') is None and not obj.get('source_payload_hex'):
+            try:
+                from .codec_model import compact, serialize_spec
+                from .v150_full import decode_hirc
+                obj['codec']=compact(decode_hirc(tid,serialize_spec(obj),oid))
+                obj['control_baseline']=copy.deepcopy(p)
+            except Exception as exc:
+                fields.append({'kind':'info','label':'Schema unavailable','text':str(exc)})
+        if obj.get('codec'):
+            groups,residual,curves=tools.catalog(obj)
+            page=getattr(self,'_logic_page',None)
+            if page is not None:
+                return self._logic_fields(obj,page,groups,curves)
+            bools=tools.boolean_controls(obj)
+            if tid==5:bools=[f for f in bools if f.get('label')!='Use playlist weights']
+            if tid==6:bools=[f for f in bools if tuple(f.get('path',()))!=('codec','values','switch.continuous_validation')]
+            if bools:fields.extend([{'kind':'section','label':'Additional behavior'}]+bools)
+            fields.append({'kind':'section','label':'Logic / specialized editors'})
+            if tid==5:fields.append({'kind':'tool','label':'Playlist / weights','text':'EDIT PLAYLIST','command':('open',('playlist',None))})
+            if tid==6:fields.append({'kind':'tool','label':'Switch mapping','text':'EDIT MAPPING','command':('open',('switch',None))})
+            if tid==9:
+                fields.append({'kind':'tool','label':'Blend layers / crossfade','text':'EDIT GRAPH','command':('open',('blend',None))})
+            if tid in (10,11):
+                fields.append({'kind':'tool','label':'Music Timeline / Automation','text':'EDIT GRAPH','command':('open',('timeline',None))})
+            for group,items in groups.items():
+                if (tid==5 and group=='Playlist / weights') or (tid==6 and group=='Switch mapping'):continue
+                if (group=='Blend layers' and tid==9) or (group=='Music timeline' and tid in (10,11)):continue
+                if items and (any(f.get('kind')!='info' for f in items) or group in ('State groups','Switch mapping','Playlist / weights','Action exceptions','FX / metadata / routing')):
+                    fields.append({'kind':'tool','label':group,'text':'EDIT TABLE','command':('open',('table',group))})
+            # One graph per compatible group; do not mix different RTPC output units.
+            remaining=[c for c in curves if not (tid==9 and c['prefix'].startswith('layer[')) and not (tid in (10,11) and c['prefix'].startswith('automation['))]
+            if tid==14:
+                attenuation=[c for c in remaining if c['prefix'].startswith('atten.curve[')]
+                if attenuation:fields.append({'kind':'tool','label':'Attenuation curves','text':'EDIT GRAPH','command':('open',('curve',attenuation))})
+                remaining=[c for c in remaining if c not in attenuation]
+            for curve in remaining:
+                fields.append({'kind':'tool','label':curve['label'],'text':'EDIT GRAPH','command':('open',('curve',curve))})
+            for path,values in tools.sources(obj['codec']):
+                for key in values:
+                    if key.endswith('.curve_count') and 'rtpc' in key and not (tid==9 and key.startswith('layer[')):
+                        fields.append({'kind':'tool','label':key[:-12]+' connections','text':'ADD RTPC CURVE','command':('add_rtpc',path,key)})
+            fields.append({'kind':'tool','label':'Advanced v150 Fields (%d)'%len(residual),'text':'HIDE' if getattr(self,'_advanced_expanded',False) else 'SHOW','command':('advanced',)})
+            if getattr(self,'_advanced_expanded',False):
+                fields.extend(residual)
+                fields.append({'kind':'schema','label':'Full schema JSON','path':('codec',),'parse':'json_schema'})
         return fields
 
+
+    def _refresh_logic_codec(self,obj):
+        from .codec_model import compact, serialize_spec
+        from .v150_full import decode_hirc
+        bid=int(getattr(self,'_logic_bank_id',0))
+        raw=serialize_spec(obj,bid)
+        obj['codec']=compact(decode_hirc(int(obj['type_id']),raw,int(obj['object_id'])))
+        obj['control_baseline']=copy.deepcopy(obj.get('params',{}))
+        return raw
+
+    def _logic_fields(self,obj,page,groups,curves):
+        from .editor_tools import inspector
+        from .editor_tools.curves import ui as cu
+        from .editor_tools.tables.ui import build_fields as table_fields
+        kind,arg=page
+        fields=[] if kind in ('curve','blend','timeline','playlist','switch','table') else [{'kind':'tool','label':'Logic editor','text':'BACK TO PROPERTIES','command':('back',)}]
+        if kind=='playlist':
+            from .editor_tools.playlist.ui import fields as playlist_fields
+            fields.extend(playlist_fields(self,obj))
+        elif kind=='switch':
+            from .editor_tools.switch_mapping.ui import fields as switch_fields
+            fields.extend(switch_fields(self,obj))
+        elif kind=='table':fields.extend(table_fields(self,obj,arg,groups))
+        elif kind=='curve':fields.extend(cu.build_fields(self,obj,arg))
+        elif kind=='blend':
+            # Crossfade and layer-specific RTPC curves use the common workspace.
+            series=[dict(c,label=('Layer '+str(int(c['prefix'].split('[',1)[1].split(']',1)[0])+1)+' · '+c['prefix'].split('].',1)[-1])) for c in curves if c['prefix'].startswith('layer[')]
+            if series:fields.extend(cu.build_fields(self,obj,series))
+            fields.append({'kind':'section','label':'Layer setup / links'})
+            # Keep layer creation and mapping controls here, not in a second editor.
+            setup=table_fields(self,obj,'Blend layers',groups)
+            def graph_owned(f):
+                p=f.get('path',());k=str(p[-1]) if p else ''
+                return any(tuple(p[:-1])==tuple(c['path']) and k.startswith(c['prefix']+'.') and not k.endswith('.child') for c in series)
+            fields.extend(f for f in setup if not graph_owned(f))
+            for path,values in inspector.sources(obj['codec']):
+                for key in values:
+                    if key.startswith('layer[') and key.endswith('.rtpc.curve_count'):
+                        fields.append({'kind':'tool','label':key[:-12]+' connections','text':'ADD RTPC CURVE','command':('add_rtpc',path,key)})
+        elif kind=='timeline':
+            from .editor_tools.timeline.ui import build_fields
+            fields.extend(build_fields(self,obj,curves))
+            fields.append({'kind':'section','label':'Track / segment settings'})
+            fields.extend(f for f in groups.get('Music timeline',[]) if not str((f.get('path') or ('',))[-1]).startswith(('clip[','clip.','marker[','marker.','segment.duration')))
+        return fields
+
+    def _logic_command(self,obj,command):
+        from .editor_tools import curves as cv,tables
+        try:
+            op=command[0]
+            if op=='back':
+                from .editor_tools.curves.ui import reset
+                reset(self);self._logic_page=None;self._graph_inspector_scroll=0;return
+            if op=='advanced':
+                self._refresh_logic_codec(obj);self._advanced_expanded=not getattr(self,'_advanced_expanded',False);return
+            if op=='open':
+                from .editor_tools.curves.ui import reset
+                reset(self);from .editor_tools.tables.ui import reset as reset_table;reset_table(self);self._refresh_logic_codec(obj);self._logic_page=command[1];self._logic_point=0;self._logic_selection=set();self._curve_transform=None;self._logic_row=0;self._logic_array=0;self._graph_inspector_scroll=0;return
+            if op=='playlist_add':
+                from .editor_tools.playlist import ui as pl
+                r=pl.rows(obj);pl.commit(self,obj,r+[(self._playlist_add_id,50000)]);self._playlist_row=len(r);return
+            if op in ('switch_add','switch_remove','switch_param'):
+                from .editor_tools.switch_mapping import ui as sw
+                v=obj['codec']['values']
+                if op=='switch_add':sw.add_value(self,obj,getattr(self,'_switch_new_name',''));self._switch_new_name='';return
+                if op=='switch_remove':
+                    sid=getattr(self,'_switch_selected',None);new=sw.replace(v,[(i,l) for i,l in sw.packages(v) if i!=sid]);
+                    if new['switch.default']==sid:new['switch.default']=0
+                    sw.commit(self,obj,new);self._switch_selected=None;return
+                n=command[1];ps=sw.params(v)
+                if not any(q[0]==n for q in ps):sw.commit(self,obj,sw.replace(v,sw.packages(v),ps+[(n,0,0,0,0)]))
+                return
+            if op=='row':self._logic_row+=command[1];return
+            if op=='array':self._logic_array=getattr(self,'_logic_array',0)+command[1];self._logic_row=0;return
+            if op=='point_next':
+                c=command[1];n=len(cv.points(self._path_get(obj,c['path'],{}),c));self._logic_point=(self._logic_point+1)%max(1,n);return
+            if op in ('point_add','point_remove'):
+                c=command[1];values=self._path_get(obj,c['path'],{});rows=cv.points(values,c);i=self._logic_point
+                if op=='point_add':rows,i=cv.add_point(rows,i)
+                elif len(rows)>1:del rows[i];i=max(0,i-1)
+                else:raise ValueError('A curve must retain at least one point')
+                new=cv.replace_points(values,c,rows);self._set_field_value(obj,{'path':c['path']},new);self._logic_point=i;return
+            if op=='row_edit':
+                _,path,count,prefix,defaults,operation=command;values=self._path_get(obj,path,{})
+                initial={}
+                if prefix=='ranseq.playlist[{i}]' and operation=='add':
+                    children=obj.get('params',{}).get('children',[])
+                    if not children:raise ValueError('Connect a child in Tree first')
+                    initial={'id':children[0]}
+                if operation=='add' and (prefix.endswith('.node[{i}]') or prefix=='switch.param[{i}]' or '.assoc[{i}]' in prefix):
+                    children=obj.get('params',{}).get('children',[])
+                    if not children:raise ValueError('Connect a child in Tree first')
+                    initial={('' if prefix.endswith('.node[{i}]') else 'node' if prefix=='switch.param[{i}]' else 'child'):children[0]}
+                new=tables.edit_rows(values,count,prefix,defaults,operation,self._logic_row,initial)
+                self._set_field_value(obj,{'path':path},new)
+                if getattr(self,'_logic_page',None) and self._logic_page[0]=='blend':
+                    from .editor_tools.curves.ui import reset
+                    reset(self)
+                return
+            if op=='curve_remove':
+                c=command[1];base,idx=c['prefix'].rsplit('[',1);idx=int(idx[:-1]);path=c['path'];values=self._path_get(obj,path,{});new=tables.edit_rows(values,base+'.curve_count',base+'[{i}]',{},'remove',idx);self._set_field_value(obj,{'path':path},new);from .editor_tools.curves.ui import reset;reset(self);self._logic_page=('blend',None) if getattr(self,'_logic_page',None) and self._logic_page[0]=='blend' else None;self._graph_inspector_scroll=0;return
+            if op=='add_rtpc':
+                _,path,key=command;self._refresh_logic_codec(obj);values=copy.deepcopy(self._path_get(obj,path,{}));idx=values[key];base=key[:-12]+'[%d]'%idx
+                values[key]=idx+1;values.pop(key+'.encoding',None)
+                from .wwise_offline_core import fnv1_32
+                values.update({base+'.id':0,base+'.type':0,base+'.accum':1,base+'.param_id':0,base+'.curve_id':fnv1_32(str(obj['object_id'])+base),base+'.scaling':0,base+'.point_count':2,base+'.p0.from':0.,base+'.p0.to':0.,base+'.p0.interp':4,base+'.p1.from':1.,base+'.p1.to':1.,base+'.p1.interp':4})
+                self._set_field_value(obj,{'path':path},values)
+                c=next(c for c in cv.discover(values,path) if c['prefix']==base);from .editor_tools.curves.ui import reset;reset(self);self._logic_page=('blend',None) if getattr(self,'_logic_page',None) and self._logic_page[0]=='blend' else ('curve',c);self._logic_point=0;self._logic_selection=set();self._curve_transform=None;self._graph_inspector_scroll=0;return
+        except Exception as exc:self.report({'WARNING'},str(exc))
+
+    def _logic_drag(self,obj,control,mx,my):
+        from .editor_tools.curves.ui import drag
+        return drag(self,obj,control,mx,my,_clamp)
+
     def _format_field_value(self, field, value):
+        if field.get('parse')=='zstring':
+            try:return bytes.fromhex(value).rstrip(b'\0').decode('utf-8',errors='replace')
+            except Exception:return str(value)
         if field.get('display')=='hex':
             try: return '0x%X'%int(value or 0)
             except Exception: return str(value or 0)
@@ -1998,8 +2338,28 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             label_w=min(max(72.0,width*0.28),130.0); text_x=x0+label_w
             _text(x0,y1-19,_fit_text(label,max(20.0,label_w-6.0),10),10,(0.64,0.69,0.74,1.0))
             _text(text_x,y1-15,_fit_text(field.get('text',''),max(20.0,x1-text_x),9),9,(0.78,0.82,0.86,1.0)); return
+        if kind=='tool':
+            rr=(x0,y0+3,x1,y1-3);_rect(*rr,(0.08,0.14,0.20,1));_text(x0+8,y1-20,_fit_text(label,max(40,width*.57),10),10,(.85,.91,.96,1));_text(x0+width*.60,y1-20,_fit_text(field['text'],width*.39,10),10,(.40,.77,1,1));self._graph_controls.append(dict(field,rect=rr));return
+        if kind=='table_plot':
+            from .editor_tools.tables.ui import draw
+            return draw(self,field,rect,_rect,_line,_text,_fit_text)
+        if kind in ('playlist_plot','switch_plot'):
+            if kind=='playlist_plot':from .editor_tools.playlist.ui import draw
+            else:from .editor_tools.switch_mapping.ui import draw
+            return draw(self,field,rect,_rect,_line,_text,_fit_text)
+        if kind in ('curve_plot','timeline_plot'):
+            if kind=='timeline_plot':from .editor_tools.timeline.ui import draw
+            else:from .editor_tools.curves.ui import draw
+            return draw(self,field,rect,_rect,_line,_text,_fit_text)
+        if kind=='schema':
+            bw=min(76.0,width*.23); paste=(x1-bw,y0+3,x1,y1-3); cp=(paste[0]-bw-4,y0+3,paste[0]-4,y1-3); edit=(x0,y0+3,cp[0]-4,y1-3)
+            active=self._graph_text_control is not None and self._graph_text_control.get('parse')=='json_schema'
+            label=self._graph_text_buffer if active else 'Full schema JSON'
+            for rr,txt,act in ((edit,label,'schema_edit'),(cp,'COPY','schema_copy'),(paste,'PASTE','schema_paste')):
+                self._button(rr,txt,False,False);self._graph_controls.append(dict(field,rect=rr,kind=act))
+            return
         value=self._field_value(obj,field)
-        wanted=float(field.get('label_w',180.0)); label_w=min(wanted,max(74.0,width*0.42),max(74.0,width-96.0)); vx0=min(x1-74.0,x0+label_w)
+        wanted=float(field.get('label_w',180.0)); label_w=min(wanted,width*.44,max(0,width-56)); vx0=x0+label_w
         label_size=10 if width<300.0 else 11
         _text(x0,y1-19,_fit_text(label,max(20.0,vx0-x0-6.0),label_size),label_size,(0.79,0.82,0.86,1.0))
         if kind=='slider':
@@ -2018,24 +2378,45 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         if obj is None:
             self._graph_view='CANVAS'; return self._draw_graph_canvas(context,g)
         tid=int(obj.get('type_id',0)); _rect(x0,y0,x1,y1,(0.020,0.024,0.030,0.99))
-        _text(x0+14,y1-28,'EDIT PROPERTIES',9,(0.55,0.65,0.74,1.0)); _text(x0+14,y1-52,self._graph_object_label(obj,False),16,(0.96,0.97,0.99,1.0)); desc=HIRC_TYPE_INFO.get(tid,('Unknown',''))[1]; _text(x0+14,y1-70,'%s  ·  HIRC %02d  ·  %s'%(HIRC_TYPE_INFO.get(tid,('Unknown',''))[0],tid,desc),9,(0.62,0.70,0.77,1.0))
+        width=x1-x0; height=y1-y0; compact=height<440 or width<650
+        page=getattr(self,'_logic_page',None); curve_page=bool(page and page[0] in ('curve','blend','timeline','playlist','switch'))
+        _text(x0+10,y1-15,_fit_text('EDIT TABLE' if page and page[0]=='table' else 'EDIT GRAPH' if curve_page else 'EDIT PROPERTIES',width-20,9),9,(0.55,0.65,0.74,1.0))
+        _text(x0+10,y1-34,_fit_text(self._graph_object_label(obj,False),width-20,13 if compact else 16),13 if compact else 16,(0.96,0.97,0.99,1.0))
         fields=self._graph_inspector_fields(obj)
-        # Stable ids let active text fields survive redraws.
-        for i,f in enumerate(fields): f['_field_id']='%d:%d'%(tid,i)
-        row_h=42.0; section_h=34.0; info_h=32.0; content_top=y1-98.0; content_bottom=y0+12.0
-        total=sum(section_h if f['kind']=='section' else info_h if f['kind']=='info' else row_h for f in fields)
-        max_scroll=max(0.0,total-(content_top-content_bottom)); self._graph_inspector_scroll=_clamp(self._graph_inspector_scroll,0.0,max_scroll)
+        for i,f in enumerate(fields):f['_field_id']=repr((tid,f.get('path'),f.get('special'),f.get('label'),i))
+        row_h=29.0 if compact else 36.0; section_h=24.0 if compact else 30.0; info_h=24.0 if compact else 30.0
+        content_top=y1-43.0; content_bottom=y0+8.0; inset=10.0 if compact else 18.0
+        plot=next((f for f in fields if f['kind'] in ('curve_plot','timeline_plot','playlist_plot','switch_plot','table_plot')),None)
+        if plot:
+            avail=max(0,content_top-content_bottom)
+            plot_h=avail if plot['kind']=='table_plot' else min(max(100.0,avail*.80),avail) if plot['kind']=='timeline_plot' else min(max(90.0,avail*.60 if plot['kind'] in ('playlist_plot','switch_plot') else avail*.73),avail)
+            self._draw_graph_control(obj,plot,(x0+inset,content_top-plot_h,x1-inset,content_top));content_top-=plot_h+4
+            fields=[f for f in fields if f is not plot]
+        def h(f):return section_h if f['kind']=='section' else info_h if f['kind']=='info' else row_h
+        total=sum(h(f) for f in fields); available=max(0,content_top-content_bottom)
+        max_scroll=max(0,total-available); self._graph_inspector_scroll=_clamp(self._graph_inspector_scroll,0,max_scroll)
         yy=content_top+self._graph_inspector_scroll
-        for f in fields:
-            h=section_h if f['kind']=='section' else info_h if f['kind']=='info' else row_h; rr=(x0+20,yy-h,x1-20,yy); yy-=h
-            if rr[3]<content_bottom or rr[1]>content_top: continue
-            self._draw_graph_control(obj,f,rr)
-        if max_scroll>0:
-            sx=x1-7; _rect(sx,content_bottom,sx+3,content_top,(0.09,0.10,0.12,1.0)); frac=(content_top-content_bottom)/float(total); hh=(content_top-content_bottom)*frac; pos=(self._graph_inspector_scroll/max_scroll)*((content_top-content_bottom)-hh); _rect(sx,content_top-hh-pos,sx+3,content_top-pos,(0.45,0.51,0.58,1.0))
+        clip=(x0+inset,content_bottom,x1-inset,content_top);self._logic_scroll_rect=clip
+        if available>0:
+            scissor=False
+            try:
+                gpu.state.scissor_set(int(clip[0]),int(clip[1]),max(1,int(clip[2]-clip[0])),max(1,int(clip[3]-clip[1])));gpu.state.scissor_test_set(True);scissor=True
+            except Exception:pass
+            try:
+                for f in fields:
+                    rr=(clip[0],yy-h(f),clip[2],yy); yy-=h(f);visible=_rect_intersection(rr,clip)
+                    if visible is None or (not scissor and visible!=rr):continue
+                    start=len(self._graph_controls);self._draw_graph_control(obj,f,rr)
+                    for c in self._graph_controls[start:]:c['rect']=_rect_intersection(c['rect'],clip) or (-1,-1,-1,-1)
+            finally:
+                if scissor:gpu.state.scissor_test_set(False)
+            if max_scroll>0:
+                sx=x1-7;_rect(sx,content_bottom,sx+3,content_top,(.09,.10,.12,1));hh=available*available/max(total,1);pos=self._graph_inspector_scroll/max_scroll*(available-hh);_rect(sx,content_top-hh-pos,sx+3,content_top-pos,(.45,.51,.58,1))
         self._button(g['graph_back'],'← BACK',False,self._button_is_pressed('GRAPH_BACK'))
         self._button(g['graph_discard'],'DISCARD NODE CHANGES',False,self._button_is_pressed('GRAPH_DISCARD'))
         self._button(g['graph_save'],'KEEP CHANGES',True,self._button_is_pressed('GRAPH_SAVE'))
-        _text(x0,y0-18,'Back / Esc discards this node edit. KEEP CHANGES returns to the graph; main APPLY writes the Wwise project.',9,(0.59,0.65,0.71,1.0))
+        # Footer occupies a dedicated row below the buttons.
+        _text(x0,g['graph_back'][1]-13,_fit_text('Esc / Back: return or discard node · KEEP CHANGES: return · APPLY: save project',max(20,x1-x0),9),9,(0.59,0.65,0.71,1.0))
 
     def _draw_graph_palette(self, context, g):
         canvas=g['graph_canvas']; x0,y0,x1,y1=canvas; _rect(x0,y0,x1,y1,(0.020,0.024,0.030,0.99)); _text(x0+14,y1-28,'ADD WWISE OBJECT',15,(0.96,0.97,0.99,1.0)); _text(x0+14,y1-47,('Pro Mode: all authorable HIRC 02–22, including Event and Sound.' if self._is_bank_mode() else 'Event Mode: Event roots and raw Sound nodes are managed elsewhere; add playback/action/shared logic here.'),9,(0.62,0.69,0.76,1.0))
@@ -2098,6 +2479,10 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         if control.get('display')=='hex':
             try: text='0x%X'%int(value or 0)
             except Exception: text=str(value or '')
+        elif control.get('parse')=='zstring':text=bytes.fromhex(value).rstrip(b'\0').decode('utf-8',errors='replace')
+        elif control.get('parse')=='json_schema':
+            from .editor_tools.schema import dumps
+            self._refresh_logic_codec(obj);text=dumps(obj['codec'])
         else: text=str(value if value is not None else '')
         self._graph_text_control=dict(control); self._graph_text_buffer=text
 
@@ -2108,13 +2493,20 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         try:
             if parse=='string': value=text
             elif parse=='int_auto': value=int(text or '0',0) & 0xffffffff
+            elif parse=='integer_value': value=int(text or '0',0)
+            elif parse=='float_value': value=float(text or '0')
             elif parse=='named_id':
                 try: value=int(text or '0',0)&0xffffffff
                 except Exception: value=fnv1_32(text) if text else 0
+            elif parse=='json_schema':
+                from .editor_tools.schema import loads
+                value=loads(text)
+            elif parse=='zstring':
+                value=(text.encode('utf-8')+b'\0').hex()
             elif parse=='hexbytes':
                 compact=''.join(text.split()); bytes.fromhex(compact); value=compact
             else: value=text
-            if obj is not None: self._set_field_value(obj,control,value)
+            if obj is not None and self._set_field_value(obj,control,value) is False:return False
         except Exception as exc:
             self.report({'WARNING'},'Invalid value for %s: %s'%(control.get('label','field'),exc)); return False
         self._graph_text_control=None; self._graph_text_buffer=''; return True
@@ -2126,12 +2518,16 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             self._commit_graph_text_field(); return True
         if event.type=='ESC':
             self._graph_text_control=None; self._graph_text_buffer=''; return True
+        if getattr(event,'ctrl',False) and event.type=='C':
+            self._owner_wm.clipboard=self._graph_text_buffer; return True
+        if getattr(event,'ctrl',False) and event.type=='V':
+            self._graph_text_buffer=str(self._owner_wm.clipboard or ''); return True
         if event.type=='BACK_SPACE':
             self._graph_text_buffer=self._graph_text_buffer[:-1]; return True
         if event.type=='DEL':
             self._graph_text_buffer=''; return True
         ch=getattr(event,'ascii','') or ''
-        if ch and ch.isprintable() and len(self._graph_text_buffer)<512:
+        if ch and ch.isprintable() and len(self._graph_text_buffer)<2000000:
             self._graph_text_buffer+=ch; return True
         return True
 
@@ -2173,7 +2569,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             {'kind':'slider','label':'Instances','path':('params','node','max_instances'),'min':0,'max':128,'integer':True,'format':'%d','label_w':108.0},
             {'kind':'section','label':'CAkSound 3D / Output'},
             {'kind':'toggle','label':'3D Position','path':('params','node','positioning_3d'),'label_w':108.0},
-            {'kind':'cycle','label':'Spatialize','path':('params','node','spatialization_mode'),'options':[(0,'None'),(1,'Position'),(2,'Orientation'),(3,'Full')],'label_w':108.0},
+            {'kind':'cycle','label':'Spatialize','path':('params','node','spatialization_mode'),'options':[(0,'None'),(1,'Position'),(2,'Position + Orientation'),(3,'Mode 3 (raw)')],'label_w':108.0},
             {'kind':'cycle','label':'Output Bus','path':('params','node','output_bus_id'),'options':self._bank_reference_options({8,18},n.get('output_bus_id',0)),'label_w':108.0},
             {'kind':'cycle','label':'Distance','path':('params','node','attenuation_id'),'options':self._bank_reference_options({14},n.get('attenuation_id',0)),'label_w':108.0},
         ]
@@ -2192,7 +2588,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                 {'kind':'slider','label':'Parent LPF','path':('params','node','lpf'),'min':0.0,'max':100.0,'format':'%.1f','label_w':108.0,'_target_id':pid},
                 {'kind':'slider','label':'Parent HPF','path':('params','node','hpf'),'min':0.0,'max':100.0,'format':'%.1f','label_w':108.0,'_target_id':pid},
                 {'kind':'toggle','label':'Parent 3D','path':('params','node','positioning_3d'),'label_w':108.0,'_target_id':pid},
-                {'kind':'cycle','label':'Parent Spatial','path':('params','node','spatialization_mode'),'options':[(0,'None'),(1,'Position'),(2,'Orientation'),(3,'Full')],'label_w':108.0,'_target_id':pid},
+                {'kind':'cycle','label':'Parent Spatial','path':('params','node','spatialization_mode'),'options':[(0,'None'),(1,'Position'),(2,'Position + Orientation'),(3,'Mode 3 (raw)')],'label_w':108.0,'_target_id':pid},
                 {'kind':'cycle','label':'Parent Bus','path':('params','node','output_bus_id'),'options':self._bank_reference_options({8,18},pn.get('output_bus_id',0)),'label_w':108.0,'_target_id':pid},
                 {'kind':'cycle','label':'Parent Distance','path':('params','node','attenuation_id'),'options':self._bank_reference_options({14},pn.get('attenuation_id',0)),'label_w':108.0,'_target_id':pid},
             ]
@@ -2315,12 +2711,54 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
     def _wave_x_to_source_time(self, state, x, rect):
         return self._x_to_time(state, x, rect)
 
+    def _load_wave(self,state):
+        if not state or not state.get('wave_pending'):return bool(state and not state.get('wave_error'))
+        try:
+            variant=state['variant']; source=state.get('source')
+            if variant.get('kind')=='IMPORTED_WEM':
+                # Cache the packed bank once per editor session; never unpack it for every row.
+                from .bank_scanner import bank_from_locator
+                from .audio_edit import _cache_dir
+                from pathlib import Path
+                key=json.dumps(source,sort_keys=True)
+                if self._wave_bank_key!=key:
+                    self._wave_bank=bank_from_locator(source);self._wave_bank_key=key
+                    self._wave_media_index={e.media_id:e for e in self._wave_bank.didx_entries()}
+                mid=self._variant_media_id(state);entry=self._wave_media_index.get(mid);data=self._wave_bank.chunk('DATA')
+                if entry is None or data is None or entry.offset+entry.size>len(data.payload):raise RuntimeError('Embedded WEM %u is unavailable'%mid)
+                blob=data.payload[entry.offset:entry.offset+entry.size]
+                path=os.path.join(_cache_dir('lazy_wem_v1'),hashlib.sha1(blob).hexdigest()+'.wem')
+                if not os.path.isfile(path):Path(path).write_bytes(blob)
+                variant['audio_path']=path;variant['audio_backend']='IMPORTED_WEM';variant['audio_source_ext']='.wem'
+            env=variant_waveform_envelope({'source':source},variant,bins=min(1000,max(256,int(self._window_region.width))))
+            state.update(_state_from_variant(variant,source=source,env=env))
+            return True
+        except Exception as exc:
+            state['wave_pending']=False;state['wave_error']=str(exc)
+            print('[WoT Sound IO] waveform: %s'%exc)
+            return False
+
+    def _load_visible_wave(self):
+        if self._closed or self._tab!='AUDIO' or self._drag or self._audio_link_picker:return
+        now=time.monotonic()
+        if now<getattr(self,'_next_wave_time',0.):return
+        indices=self._audio_visible_indices(); rows=self._geometry()['rows']
+        visible=indices[self._scroll:self._scroll+len(rows)]
+        if self._selected in visible:visible=[self._selected]+[i for i in visible if i!=self._selected]
+        for i in visible:
+            state=self._states[i]
+            if state.get('wave_pending'):
+                self._load_wave(state);self._next_wave_time=time.monotonic()+.20;self._area.tag_redraw();break
+
     def _draw_output_wave(self, state, rect, selected=False):
         x0, y0, x1, y1 = rect
         _rect(x0, y0, x1, y1, (0.025,0.031,0.040,1.0))
         mid=(y0+y1)*0.5; amp=(y1-y0)*0.34
         _line(x0,mid,x1,mid,(0.25,0.29,0.34,1.0),1.0)
 
+        if state.get('wave_pending') or state.get('wave_error'):
+            _text_centered(x0,y0,x1,y1,'Loading waveform…' if state.get('wave_pending') else 'Preview unavailable',9,(.60,.67,.74,1))
+            return
         duration=max(1e-12,float(state['duration']))
         target=max(0.0,float(state['target_duration']))
         if target <= 1e-12:
@@ -2447,12 +2885,29 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         if action=='PLAY':
             self._preview(context); return {'RUNNING_MODAL'}
         if action=='NATURAL':
-            if st: st['target_duration']=max(self._min_time(context),st['duration'])
+            if st and self._load_wave(st): st['target_duration']=max(self._min_time(context),st['duration'])
             return {'RUNNING_MODAL'}
         if action=='CANCEL':
             self._cleanup(context); return {'CANCELLED'}
         if action=='APPLY':
             ok=self._apply(context); self._cleanup(context); return {'FINISHED'} if ok else {'CANCELLED'}
+        if action=='REPLACE_AUDIO':
+            try:
+                import uuid
+                if not st or not self._variant_sound_id(st):return {'RUNNING_MODAL'}
+                rec=dict(load_project(self._collection).get('events',{}).get(self.event_name,{}) or {})
+                rec['variants']=[dict(state['variant'],audio_edit=_settings_for_state(state)) for state in self._states]
+                rec['selected_variant']=self._selected;rec['hirc_graph']=self._graph
+                if self._graph_dirty:rec['hirc_graph_dirty']=True
+                token=uuid.uuid4().hex;sid=self._variant_sound_id(st)
+                target=int((self._selected_graph_object() or {}).get('object_id',0))&0xffffffff
+                if not self._graph_audio_available(self._selected_graph_object()):target=sid
+                _REPLACE_SESSIONS[token]={'record':rec,'sid':sid,'target':target,'dirty':self._graph_dirty,'event':self.event_name,'collection':self.collection_name}
+                self._cleanup(context)
+                bpy.ops.wot_sound.replace_audio('INVOKE_DEFAULT',resume_token=token)
+                return {'FINISHED'}
+            except Exception as exc:
+                self.report({'ERROR'},str(exc));return {'CANCELLED'} if self._closed else {'RUNNING_MODAL'}
         if action=='ADD_NEW':
             # File selection is an external Blender operator, so carry the whole
             # in-modal Event state into it instead of APPLYing early. If the user
@@ -2581,7 +3036,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         self._button(g['add_new'],'+ NEW SOUND',can_new,self._button_is_pressed('ADD_NEW'))
         self._button(g['add_existing'],'+ EXISTING',can_existing,self._button_is_pressed('ADD_EXISTING'))
         self._button(g['del'],'−',False,self._button_is_pressed('DEL'))
-        self._row_rects=[]; visible_rows=len(g['rows'])
+        self._row_rects=[]; self._replace_rects=[]; visible_rows=len(g['rows'])
         if not indices:
             r=g['rows'][0]; _rect(*r,(0.025,0.031,0.040,1.0))
             if can_new and can_existing:
@@ -2599,30 +3054,37 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                 pos=self._scroll+slot
                 if pos>=len(indices): break
                 idx=indices[pos]; state=self._states[idx]; selected=(idx==self._selected)
+                replace_rect=(r[2]-24,r[1],r[2],r[3]);r=(r[0],r[1],r[2]-28,r[3])
                 if selected: _rect(r[0]-3,r[1]-3,r[2]+3,r[3]+3,(1.0,0.75,0.14,1.0))
                 self._draw_output_wave(state,r,selected)
                 sound=self._sound_object_for_state(state)
                 sname=self._sound_display_name(sound) if sound else ('Sound %u'%self._variant_sound_id(state) if self._variant_sound_id(state) else 'Unmatched Sound')
                 media_name=str((state.get('variant') or {}).get('name') or '').strip()
-                _text(r[0]+8,r[3]-17,sname[:52],11,(1.0,0.86,0.34,1.0) if selected else (0.80,0.83,0.86,1.0))
+                _text(r[0]+8,r[3]-17,_fit_text(sname,max(10,(r[2]-r[0])*.58-12),11),11,(1.0,0.86,0.34,1.0) if selected else (0.80,0.83,0.86,1.0))
                 if media_name and media_name!=sname:
-                    _text(r[0]+8,r[1]+8,('media: '+media_name)[:64],8,(0.56,0.63,0.70,1.0))
-                fps=_fps(context); meta='%.3fs / %df' % (state['target_duration'],int(round(state['target_duration']*fps))); mw,_=_dims(meta,10); _text(r[2]-mw-9,r[3]-18,meta,10,(0.66,0.70,0.74,1.0)); self._row_rects.append((idx,r))
+                    _text(r[0]+8,r[1]+8,_fit_text('media: '+media_name,max(10,r[2]-r[0]-16),8),8,(0.56,0.63,0.70,1.0))
+                fps=_fps(context); meta='…' if state.get('wave_pending') or state.get('wave_error') else '%.3fs / %df' % (state['target_duration'],int(round(state['target_duration']*fps))); mw,_=_dims(meta,10); _text(r[2]-mw-9,r[3]-18,meta,10,(0.66,0.70,0.74,1.0)); self._row_rects.append((idx,r))
+                sound_id=self._variant_sound_id(state)
+                if sound_id and sound is not None and int((sound.get('params') or {}).get('plugin_id',0x10001))&15==1:
+                    _rect(*replace_rect,(.13,.20,.27,1))
+                    cx=(replace_rect[0]+replace_rect[2])*.5;cy=(replace_rect[1]+replace_rect[3])*.5;col=(.80,.91,1,1)
+                    _lines(((cx-6,cy+3),(cx+6,cy+3),(cx+3,cy+6),(cx+6,cy+3),(cx+3,cy),(cx+6,cy+3),(cx+6,cy-3),(cx-6,cy-3),(cx-3,cy),(cx-6,cy-3),(cx-3,cy-6),(cx-6,cy-3)),col,1.4)
+                    self._replace_rects.append((idx,replace_rect))
             if len(indices)>visible_rows:
                 lx=g['list'][2]+5; ly0=g['list'][1]; ly1=g['list'][3]; _rect(lx,ly0,lx+4,ly1,(0.10,0.11,0.13,1.0)); frac=visible_rows/float(len(indices)); hh=(ly1-ly0)*frac; pos=(self._scroll/float(max_scroll or 1))*((ly1-ly0)-hh); _rect(lx,ly1-hh-pos,lx+4,ly1-pos,(0.46,0.50,0.56,1.0))
         self._draw_audio_sound_panel(context,g)
         st=self._selected_state(); sx0,sy0,sx1,sy1=g['size']; _text(sx0,sy1+15,'OUTPUT SIZE',11,(0.84,0.87,0.91,1.0))
-        if st:
+        if st and not st.get('wave_pending') and not st.get('wave_error'):
             fps=_fps(context); txt='%.3fs / %df' % (st['target_duration'],int(round(st['target_duration']*fps))); tw,_=_dims(txt,10); _text(sx1-tw,sy1+15,txt,10,(0.78,0.82,0.86,1.0)); hx=self._size_x(st,g['size']); _rect(sx0,sy0,sx1,sy1,(0.065,0.073,0.085,1.0)); _rect(sx0,sy0,hx,sy1,(0.19,0.49,0.31,1.0)); _line(hx,sy0-5,hx,sy1+5,(0.98,0.98,0.98,1.0),4.0); natural=max(0.0,st['trim_out']-st['trim_in']); _text(sx0,sy0-17,'trim %.3fs..%.3fs   selected %.3fs' % (st['trim_in'],st['trim_out'],natural),9,(0.61,0.65,0.69,1.0))
         else: _rect(sx0,sy0,sx1,sy1,(0.065,0.073,0.085,1.0))
         self._button(g['play'],'PLAY [Space]',False,self._button_is_pressed('PLAY')); self._button(g['natural'],'NATURAL SIZE [R]',False,self._button_is_pressed('NATURAL'))
-        footer='AUDIO shows real CAkSound objects reached/affected by the selected graph node; Event roots themselves have no AUDIO scope.'
+        footer='Right-side arrows: Replace Audio (keeps Sound ID and links) • + Add Sound • − Remove Sound'
         _text(px0+14,py0+7,_fit_text(footer,max(20.0,px1-px0-28.0),8),8,(0.59,0.63,0.68,1.0))
         self._draw_audio_link_picker(g)
 
     def _draw_graph_body(self, context, g):
         x0,y0,x1,y1=g['graph_canvas']
-        if self._graph_view!='REBUILD_CONFIRM':
+        if self._graph_view=='CANVAS':
             body_title=('BANK GRAPH / PRO  •  all Events + HIRC 02–22' if self._is_bank_mode() else 'EVENT GRAPH  •  Event → Event Action → Playback Logic → Shared Output / FX')
             body_size=10 if (x1-x0)<700.0 else 12
             _text(x0,y1+12,_fit_text(body_title,max(30.0,x1-x0),body_size),body_size,(0.80,0.84,0.88,1.0))
@@ -2633,11 +3095,13 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             self._graph_view='CANVAS'; self._draw_graph_canvas(context,g)
 
     def _draw(self):
+        global _UI_FONT_SCALE
         if self._closed: return
         context=bpy.context
         try:
             if context.area is None or self._area is None or context.area.as_pointer()!=self._area.as_pointer() or context.region is None or context.region.type!='WINDOW': return
-            g=self._geometry(); px0,py0,px1,py1=g['panel']; hx0,hy0,hx1,hy1=g['header']; wr=self._refresh_window_region(); gpu.state.blend_set('ALPHA')
+            self._draw_index()
+            g=self._geometry(); px0,py0,px1,py1=g['panel']; hx0,hy0,hx1,hy1=g['header']; wr=self._refresh_window_region(); _UI_FONT_SCALE=_clamp(min((px1-px0)/1000.0,(py1-py0)/650.0),.72,1.15); gpu.state.blend_set('ALPHA')
             _rect(0,0,float(wr.width),float(wr.height),(0,0,0,0.12)); _rect(px0,py0,px1,py1,(0.022,0.025,0.030,0.94)); _rect(hx0,hy0,hx1,hy1,(0.006,0.007,0.009,1.0))
             # Bottom-right drag grip: users can resize the custom editor just
             # like a floating window. Double-clicking it returns to auto-size.
@@ -2651,7 +3115,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             subtitle='Complete bank hierarchy / Event + HIRC 02–22 authoring' if self._is_bank_mode() else 'Audio + visual HIRC 02–22 authoring'
             compact=bool(g.get('compact_w'))
             title_size=14 if compact else 17
-            _text(px0+18 if compact else px0+22,py1-29 if compact else py1-31,title,title_size,(0.98,0.98,0.98,1.0))
+            _text(px0+18 if compact else px0+22,py1-29 if compact else py1-31,_fit_text(title,(px1-px0)*.56,title_size),title_size,(0.98,0.98,0.98,1.0))
             if not compact:
                 _text(px0+22,py1-45,subtitle,9,(0.67,0.69,0.73,1.0))
             right='ALL EVENTS' if self._is_bank_mode() else self.event_name
@@ -2660,7 +3124,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                 tw,_=_dims(right,9)
                 if tw < max(80.0,(px1-px0)*0.38): _text(px1-tw-18,py1-27,right,9,(0.75,0.80,0.84,1.0))
             else:
-                tw,_=_dims(right,11); _text(px1-tw-20,py1-29,right,11,(0.75,0.80,0.84,1.0))
+                right=_fit_text(right,(px1-px0)*.38,11);tw,_=_dims(right,11); _text(px1-tw-20,py1-29,right,11,(0.75,0.80,0.84,1.0))
             if not self._is_bank_mode():
                 audio_available=self._graph_audio_available(self._selected_graph_object()) or bool(self._audio_filter_indices is not None)
                 self._button(g['tab_audio'],'AUDIO' if audio_available else 'AUDIO — SELECT SOUND CONTEXT',self._tab=='AUDIO' and audio_available,False)
@@ -2671,6 +3135,8 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                 self._button(g['cancel'],'CANCEL [Esc]',False,self._button_is_pressed('CANCEL')); self._button(g['apply'],'APPLY [Enter]',True,self._button_is_pressed('APPLY'))
         except Exception: traceback.print_exc()
         finally:
+            self._frame_index=None;self._frame_parents=None;self._frame_memo=None
+            _UI_FONT_SCALE=1.0
             try: gpu.state.blend_set('NONE')
             except Exception: pass
 
@@ -2692,6 +3158,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         global _ACTIVE_EDITOR
         if self._closed: return
         self._closed=True
+        self._wave_bank=None;self._wave_bank_key=None;self._wave_media_index={}
         if _ACTIVE_EDITOR is self: _ACTIVE_EDITOR=None
         self._clear_press_timer(context)
         if self._lifetime_timer is not None:
@@ -2722,6 +3189,11 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             # Pro-mode Events become Sequence-less Sound3D emitters; removed
             # Events remove their prefab references/tracks.
             try:
+                from .bank_editor import is_bank_collection, sync_event_objects
+                if is_bank_collection(self._collection):
+                    sync_event_objects(self._collection)
+                    self._bank_old_event_names=list(result.get('events',{}).keys())
+                    return
                 root,_col=_root_col(bpy.context)
                 if root is not None:
                     from .prefab_bridge import sync_project_events_to_prefab
@@ -2741,7 +3213,10 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             rec['hirc_graph']=self._graph
             if self._graph_dirty: rec['hirc_graph_dirty']=True
         for k in ('audio_path','source_audio_path','audio_backend','audio_source_ext','audio_edit'): rec.pop(k,None)
-        project['events'][self.event_name]=rec; save_project(self._collection,project)
+        project['events'][self.event_name]=rec
+        from .media_replace import propagate_replacements
+        propagate_replacements(project,self.event_name,variants)
+        save_project(self._collection,project)
         # Equal HIRC IDs are shared authoring state across Event closures. A
         # change in AUDIO or graph inspector must immediately become the same
         # value anywhere that shared object is shown.
@@ -2779,7 +3254,8 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         if not st: return
         try:
             from . import runtime
-            base=bake_edited_audio(st['variant'],force=False,settings_override=_settings_for_state(st))
+            if not self._load_wave(st):raise RuntimeError(st.get('wave_error','Audio preview unavailable'))
+            base=bake_variant_audio({'source':st.get('source')},st['variant'],force=False,settings_override=_settings_for_state(st))
             params=self._selected_sound_preview_params()
             path=self._hirc_preview_wav(base,params)
             # If NumPy was unavailable and DSP stayed on the base file, at least
@@ -2795,7 +3271,7 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             self._save()
             if self._is_bank_mode():
                 self.report({'INFO'},'Bank Graph / Pro changes saved'); return True
-            for state in self._states: bake_edited_audio(state['variant'],force=False,settings_override=_settings_for_state(state))
+            # APPLY persists authoring values only. Decode/bake on preview or export.
             self.report({'INFO'},'Saved %d sound variant(s): %s' % (len(self._states),self.event_name)); return True
         except Exception as exc: traceback.print_exc(); self.report({'ERROR'},str(exc)); return False
 
@@ -2835,40 +3311,58 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
             _,self._collection=_root_col(context)
         if self._collection is None: self._cleanup(context); self.report({'ERROR'},'Prefab resource collection not found'); return {'CANCELLED'}
         self.collection_name=self._collection.name
+        self._wave_bank=None;self._wave_bank_key=None;self._wave_media_index={};self._next_wave_time=0.;self._drag=None;self._frame_index=None;self._frame_parents=None;self._frame_memo=None;self._replace_rects=[]
+        entry_project=load_project(self._collection);self._entry_bank_id=int(entry_project.get('bank_document_meta',{}).get('bank_id',0))
+        resumed=_REPLACE_SESSIONS.pop(self.resume_token,None) if self.resume_token else None
+        self.resume_token=''
         if self._is_bank_mode():
             self._states=[]; self._selected=-1; self._scroll=0
             try:
-                self._bank_old_event_names=list(load_project(self._collection).get('events',{}).keys())
-                self._graph=bank_graph_from_project(self._collection)
+                self._bank_old_event_names=list(entry_project.get('events',{}).keys())
+                self._graph=bank_graph_from_project(self._collection,entry_project)
             except Exception as exc:
                 traceback.print_exc(); self._cleanup(context); self.report({'ERROR'},'Bank graph: %s'%exc); return {'CANCELLED'}
         else:
-            try: rec=ensure_editable_variants(self._collection,self.event_name)
+            try:
+                rec=resumed['record'] if resumed else entry_project.get('events',{}).get(self.event_name)
+                if not rec or not rec.get('hirc_graph'):rec=ensure_editable_variants(self._collection,self.event_name)
             except Exception as exc: self._cleanup(context); traceback.print_exc(); self.report({'ERROR'},str(exc)); return {'CANCELLED'}
             variants=variants_from_record(rec); self._states=[]
             bins=max(700,min(1400,int(self._window_region.width*1.2)))
             for v in variants:
-                try: self._states.append(_state_from_variant(v,bins=bins))
+                try: self._states.append(_state_from_variant(v,bins=bins,source=rec.get('source')))
                 except Exception as exc:
-                    traceback.print_exc(); self.report({'WARNING'},'Variant skipped: %s' % exc)
+                    traceback.print_exc(); self._cleanup(context); self.report({'ERROR'},'Audio variant could not be opened (nothing removed): %s' % exc); return {'CANCELLED'}
             self._selected=selected_variant_index(rec) if self._states else -1
             if self._selected>=0: self._selected=min(self._selected,len(self._states)-1)
             self._scroll=max(0,self._selected-_VISIBLE_ROWS+1) if self._selected>=_VISIBLE_ROWS else 0
             try:
-                self._graph=ensure_hirc_graph(self._collection,self.event_name)
+                self._graph=rec.get('hirc_graph') or ensure_hirc_graph(self._collection,self.event_name)
+                if self._graph.get('auto_topology') and not resumed:
+                    from .hirc_graph import sync_default_event_graph
+                    self._graph=sync_default_event_graph(self._graph,self.event_name,variants)
+                # Legacy direct-audio variants use role-based identity. Resolve once.
+                roles={o.get('role'):int(o.get('object_id',0)) for o in self._graph.get('objects',[]) if int(o.get('type_id',0))==2}
+                for i,state in enumerate(self._states):
+                    if not self._variant_sound_id(state) and roles.get('variant:%d'%i):state['variant']['sound_id']=roles['variant:%d'%i]
             except Exception as exc:
                 traceback.print_exc(); self._cleanup(context); self.report({'ERROR'},'HIRC graph: %s'%exc); return {'CANCELLED'}
         self._action_link_signature=None; self._action_link_cache={}
         self._action_initial_ids={int(o.get('object_id',0))&0xffffffff for o in self._graph_objects()}
         try:
-            self._action_bank_context={} if self._is_bank_mode() else bank_graph_from_project(self._collection)
+            self._action_bank_context={} if self._is_bank_mode() else bank_graph_from_project(self._collection,entry_project)
         except Exception:
             traceback.print_exc(); self._action_bank_context={}
+        self._logic_bank_id=int(getattr(self,'_entry_bank_id',0));self._curve_transform=None;self._logic_selection=set()
         self._graph_selected=int((self._graph or {}).get('selected',-1)); self._graph_scroll=0; self._graph_scroll_max=0.0; self._graph_show_full=self._is_bank_mode(); self._graph_dirty=False; self._tab='HIRC' if self._is_bank_mode() else str(self.start_tab or 'HIRC'); self._graph_view='CANVAS'; self._graph_edit_backup=None; self._graph_edit_index=-1; self._graph_dirty_before_edit=False; self._graph_controls=[]; self._graph_node_rects={}; self._graph_node_columns={}; self._graph_node_raw_rects={}; self._graph_body_clip=None; self._graph_palette_rects=[]; self._graph_inspector_scroll=0; self._graph_drag_control=None; self._graph_text_control=None; self._graph_text_buffer=''; self._audio_filter_media_ids=None; self._audio_filter_sound_ids=None; self._audio_filter_indices=None; self._audio_filter_label=''; self._audio_sound_controls=[]; self._audio_sound_drag_control=None; self._audio_props_scroll=0.0; self._audio_props_scroll_max=0.0; self._audio_target_container_id=(int(self.initial_audio_target_hirc_id or 0)&0xFFFFFFFF) if not self._is_bank_mode() else 0; self._audio_target_resource_id=0; self._audio_link_target_id=0; self._audio_sound_name_rect=None; self._audio_link_picker=False; self._audio_link_query=''; self._audio_link_rects=[]
         if self._audio_target_container_id and not self._is_bank_mode():
             _i,_o=self._graph_object_by_id(self._audio_target_container_id)
             if _o is not None:
                 self._graph_selected=_i; self._graph['selected']=_i; self._open_graph_selection_in_audio()
+        if resumed:
+            self._graph_dirty=bool(resumed.get('dirty'));self._selected=next((i for i,v in enumerate(self._states) if self._variant_sound_id(v)==resumed['sid']),self._selected)
+            self._scroll=max(0,self._selected-_VISIBLE_ROWS+1);self._tab='AUDIO'
+            if self._audio_filter_indices is not None and self._selected in self._audio_filter_indices:self._scroll=max(0,self._audio_filter_indices.index(self._selected)-_VISIBLE_ROWS+1)
         self._panel_pos=None; self._panel_size_override=None
         self._handler=bpy.types.SpaceView3D.draw_handler_add(self._draw,(), 'WINDOW','POST_PIXEL')
         self._lifetime_timer=self._owner_wm.event_timer_add(0.25,window=self._owner_window)
@@ -2898,7 +3392,9 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         if self._pending_action:
             result=self._consume_pending_button_action(context,force=False)
             if result is not None: return result
-        if event.type=='TIMER': return {'PASS_THROUGH'}
+        if event.type=='TIMER':
+            self._load_visible_wave()
+            return {'PASS_THROUGH'}
 
         # Shared/output + opens an in-modal existing-Sound search. It accepts
         # normal typing and Ctrl+V so copied AUDIO names can be pasted verbatim.
@@ -2909,12 +3405,35 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
         # Text entry is owned by the visual inspector.  It never opens a Blender
         # property popup and therefore cannot accidentally close the Wwise editor.
         if self._tab=='HIRC' and self._graph_view=='INSPECTOR' and self._graph_text_control is not None:
+            if getattr(self,'_logic_page',None) and self._logic_page[0]=='table' and event.type=='LEFTMOUSE' and event.value=='PRESS':
+                if not self._commit_graph_text_field():return {'RUNNING_MODAL'}
             if event.type not in {'LEFTMOUSE','WHEELUPMOUSE','WHEELDOWNMOUSE','MOUSEMOVE'}:
                 if self._handle_graph_text_event(event): return {'RUNNING_MODAL'}
 
+        if self._tab=='HIRC' and self._graph_view=='INSPECTOR' and self._graph_text_control is None:
+            from .editor_tools.curves import ui as curve_ui
+            from .editor_tools.timeline import ui as timeline_ui
+            from .editor_tools import viewport
+            try:
+                mx,my=self._window_xy(event);obj=self._selected_graph_object()
+                if getattr(self,'_curve_transform',None):
+                    if curve_ui.modal(self,obj,event,mx,my):return {'RUNNING_MODAL'}
+                if getattr(self,'_timeline_transform',None):
+                    if timeline_ui.modal(self,obj,event,mx,my):return {'RUNNING_MODAL'}
+                from .editor_tools.playlist import ui as playlist_ui
+                from .editor_tools.switch_mapping import ui as switch_ui
+                from .editor_tools.tables import ui as table_ui
+                if table_ui.modal(self,obj,event,mx,my) or playlist_ui.modal(self,obj,event,mx,my) or switch_ui.modal(self,obj,event,mx,my):return {'RUNNING_MODAL'}
+                if viewport.nav(self,event,mx,my):return {'RUNNING_MODAL'}
+                if timeline_ui.modal(self,obj,event,mx,my) or curve_ui.modal(self,obj,event,mx,my):return {'RUNNING_MODAL'}
+            except Exception as exc:
+                self._curve_transform=None;self._timeline_transform=None;self._editor_pan=None;self._playlist_drag=None;self._switch_wire=None;self._table_picker=None;self.report({'WARNING'},str(exc));return {'RUNNING_MODAL'}
+
         if event.type=='ESC' and event.value=='PRESS':
             if self._tab=='HIRC' and self._graph_view!='CANVAS':
-                if self._graph_view=='INSPECTOR': self._schedule_button_action(context,'GRAPH_BACK','GRAPH_BACK')
+                if self._graph_view=='INSPECTOR':
+                    if getattr(self,'_logic_page',None) is not None:curve_ui.reset(self);self._logic_page=None;self._graph_inspector_scroll=0
+                    else:self._schedule_button_action(context,'GRAPH_BACK','GRAPH_BACK')
                 else: self._graph_view='CANVAS'
                 return {'RUNNING_MODAL'}
             self._schedule_button_action(context,'CANCEL','CANCEL'); return {'RUNNING_MODAL'}
@@ -3006,6 +3525,11 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                         if _inside(mx,my,rr):
                             self._graph_preset_selected=key; return {'RUNNING_MODAL'}
                 elif self._graph_view=='INSPECTOR':
+                    if _inside(mx,my,g['graph_back']) and getattr(self,'_logic_page',None) is not None:
+                        if self._graph_text_control is None or self._commit_graph_text_field():
+                            from .editor_tools.curves.ui import reset
+                            reset(self);self._logic_page=None;self._graph_inspector_scroll=0
+                        return {'RUNNING_MODAL'}
                     if _inside(mx,my,g['graph_back']) or _inside(mx,my,g['graph_discard']): self._schedule_button_action(context,'GRAPH_DISCARD','GRAPH_DISCARD'); return {'RUNNING_MODAL'}
                     if _inside(mx,my,g['graph_save']): self._schedule_button_action(context,'GRAPH_SAVE','GRAPH_SAVE'); return {'RUNNING_MODAL'}
                     obj=self._selected_graph_object()
@@ -3014,7 +3538,26 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                         if self._graph_text_control is not None and control.get('kind')!='text':
                             if not self._commit_graph_text_field(): return {'RUNNING_MODAL'}
                         kind=control.get('kind')
-                        if kind=='slider':
+                        if kind=='tool':self._logic_command(obj,control['command'])
+                        elif kind in {'curve_plot','curve_add','curve_legend','curve_legend_step','timeline_lanes','timeline_display'}:
+                            from .editor_tools.curves import ui as curve_ui
+                            from .editor_tools.timeline import ui as timeline_ui
+                            try:
+                                if kind=='curve_add':curve_ui.add(self,obj,control);self._timeline_focus='curves'
+                                elif kind in ('timeline_lanes','timeline_display'):timeline_ui.click(self,control,mx,my,event.shift)
+                                else:curve_ui.click(self,control,mx,my,event.shift)
+                            except Exception as exc:self.report({'WARNING'},str(exc))
+                        elif kind in {'schema_copy','schema_paste','schema_edit'}:
+                            try:
+                                if kind=='schema_copy':
+                                    from .editor_tools.schema import dumps
+                                    self._refresh_logic_codec(obj);self._owner_wm.clipboard=dumps(obj['codec'],pretty=True);self.report({'INFO'},'Schema copied')
+                                elif kind=='schema_paste':
+                                    from .editor_tools.schema import loads
+                                    value=loads(self._owner_wm.clipboard);self._set_field_value(obj,{'path':('codec',)},value);self.report({'INFO'},'Schema applied')
+                                else:self._begin_graph_text_field(obj,control)
+                            except Exception as exc:self.report({'WARNING'},'Schema: %s'%exc)
+                        elif kind=='slider':
                             self._graph_drag_control=control; self._graph_slider_from_mouse(obj,control,mx)
                         elif kind=='toggle':
                             self._set_field_value(obj,control,not bool(self._field_value(obj,control)))
@@ -3080,20 +3623,26 @@ class WOT_SOUND_OT_edit_audio(bpy.types.Operator):
                 return {'RUNNING_MODAL'}
             if _inside(mx,my,g['del']): self._schedule_button_action(context,'DEL','DEL'); return {'RUNNING_MODAL'}
             if _inside(mx,my,g['header']): self._drag='PANEL'; self._drag_anchor=(mx,my); self._drag_origin=tuple(self._panel_pos or (0,0)); return {'RUNNING_MODAL'}
+            for idx,r in self._replace_rects or []:
+                if _inside(mx,my,r):
+                    self._selected=idx;self._schedule_button_action(context,'REPLACE_AUDIO','REPLACE_AUDIO');return {'RUNNING_MODAL'}
             for idx,r in self._row_rects or []:
                 if _inside(mx,my,r):
                     if idx!=self._selected: self._selected=idx; st=self._selected_state()
-                    if st:
+                    if st and not st.get('wave_pending') and not st.get('wave_error'):
                         lx=self._source_time_to_wave_x(st,st['trim_in'],r); rx=self._source_time_to_wave_x(st,st['trim_out'],r); dl,dr=abs(mx-lx),abs(mx-rx)
                         if min(dl,dr)<=15.0: self._drag='TRIM_IN' if dl<=dr else 'TRIM_OUT'
                     return {'RUNNING_MODAL'}
-            if st and g['size'][1]-12<=my<=g['size'][3]+12 and abs(mx-self._size_x(st,g['size']))<=18.0: self._drag='SIZE'; return {'RUNNING_MODAL'}
+            if st and not st.get('wave_pending') and not st.get('wave_error') and g['size'][1]-12<=my<=g['size'][3]+12 and abs(mx-self._size_x(st,g['size']))<=18.0: self._drag='SIZE'; return {'RUNNING_MODAL'}
 
         if event.type=='LEFTMOUSE' and event.value=='RELEASE':
             self._drag=None; self._resize_mode=''; self._graph_drag_control=None; self._audio_sound_drag_control=None; return {'RUNNING_MODAL'}
         if event.type=='MOUSEMOVE':
             if self._tab=='HIRC' and self._graph_view=='INSPECTOR' and self._graph_drag_control is not None:
-                obj=self._selected_graph_object(); self._graph_slider_from_mouse(obj,self._graph_drag_control,mx); return {'RUNNING_MODAL'}
+                obj=self._selected_graph_object(); control=self._graph_drag_control
+                if control.get('kind')=='curve_plot':self._logic_drag(obj,control,mx,my)
+                else:self._graph_slider_from_mouse(obj,control,mx)
+                return {'RUNNING_MODAL'}
             if self._tab=='AUDIO' and self._audio_sound_drag_control is not None:
                 sound=self._sound_object_for_state(self._selected_state()); target=self._audio_control_target(self._audio_sound_drag_control,sound)
                 if target is not None: self._graph_slider_from_mouse(target,self._audio_sound_drag_control,mx)

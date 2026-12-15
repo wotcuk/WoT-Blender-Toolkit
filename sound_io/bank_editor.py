@@ -186,21 +186,9 @@ def import_bank_resource(context, filepath):
 
     names = resolve_event_names(game_path(context), event_ids)
     root, col = create_bank_resource(context, os.path.basename(filepath), filepath)
-    locator = _file_locator(filepath)
-    project = empty_project()
-    events = project.setdefault('events', {})
-
-    for eid in event_ids:
-        resolved = names.get(eid)
-        name = resolved or ('Event_%u' % eid)
-        # Guard against an extremely rare FNV collision/name duplicate without
-        # losing either HIRC Event in Blender's dict-backed project.
-        if name in events:
-            name = '%s__%u' % (name, eid)
-        rec = make_import_record_by_id(name, eid, locator)
-        rec['event_name_resolved'] = bool(resolved)
-        rec['bank_editor_imported'] = True
-        events[name] = rec
+    from .unified_bank import pack_media, import_project
+    locator = pack_media(bank)
+    project = import_project(bank, names, locator)
 
     save_project(col, project)
     sync_event_objects(col)
@@ -542,11 +530,18 @@ class WOT_BNK_OT_export(bpy.types.Operator, ExportHelper):
     filter_glob: bpy.props.StringProperty(default='*.bnk', options={'HIDDEN'})
     collection_name: bpy.props.StringProperty(options={'HIDDEN'})
 
+    replace_existing_bank: bpy.props.BoolProperty(name='Replace Existing Bank', description='Allow this bank to replace the matching existing bank and reuse its Event IDs', default=False)
+
+    def draw(self, context):
+        self.layout.prop(self, 'replace_existing_bank')
+        self.layout.label(text='Matching bank ID and filename required for replacement')
+
     def invoke(self, context, event):
         col = bpy.data.collections.get(self.collection_name) if self.collection_name else bank_context(context)[1]
         if col:
             src = str(getattr(col, 'wot_bnk_source_path', '') or '')
-            self.filepath = src or os.path.join(os.path.expanduser('~'), col.name if col.name.lower().endswith('.bnk') else col.name + '.bnk')
+            name = os.path.basename(src) if src else (col.name if col.name.lower().endswith('.bnk') else col.name + '.bnk')
+            self.filepath = os.path.join(os.path.expanduser('~'), name)
         return ExportHelper.invoke(self, context, event)
 
     def execute(self, context):
@@ -555,7 +550,8 @@ class WOT_BNK_OT_export(bpy.types.Operator, ExportHelper):
             self.report({'ERROR'}, 'Select a WoT BNK resource')
             return {'CANCELLED'}
         try:
-            result = build_bank(self.filepath, _all_event_records(col))
+            from .unified_bank import export_collection
+            result = export_collection(col, self.filepath, self.replace_existing_bank, game_path(context))
             col.wot_sound_bank_output = result['path']
             self.report({'INFO'}, 'BNK exported: %s (%d Events/media graph, %d media)' % (
                 result['path'], result['hirc'], result['media']))
@@ -585,6 +581,10 @@ class VIEW3D_PT_wot_bnk(bpy.types.Panel):
         if getattr(col, 'wot_bnk_source_path', ''):
             layout.label(text=os.path.basename(col.wot_bnk_source_path), icon='LINKED')
 
+        tree = layout.operator('wot_sound.edit_audio', text='Bank Tree', icon='NODETREE')
+        tree.collection_name = col.name
+        tree.editor_scope = 'BANK'
+        tree.start_tab = 'HIRC'
         header = layout.row(align=True)
         header.prop(context.window_manager, 'wot_bnk_event_search', text='', icon='VIEWZOOM')
         rescan = header.operator('wot_bnk.rescan_names', text='', icon='FILE_REFRESH')

@@ -23,3 +23,17 @@ def apply_membership(current,selected,hidden,code,action):
     if action=='DESELECT' and current==code:return current,False
     return current,selected
 
+
+
+def split_mixed_quad(vertices, code):
+    """Native quad diagonal 0--2, in Blender winding. Each triangle gets one bit."""
+    v=tuple(vertices);tag,a,b=decode(code)
+    if len(v)!=4 or len(set(v))!=4 or a==b:raise ValueError('Expected mixed interior quad')
+    return ((v[:3],encode(tag,a)),((v[0],v[2],v[3]),encode(tag,b)))
+
+
+def uniform_face_code(code):
+    """A non-quad cannot encode two independent native triangle flags.
+    Use the first bit (same convention as the legacy triangle writer)."""
+    tag,a,b=decode(code)
+    return encode(tag,a) if a!=b else code

@@ -30,13 +30,25 @@ def append_primitive(model,kind,g,*,max_penetration,convex_radius=0.,user_data=0
                 o=g['obb'];mass=rounded_box([o[3],o[7],o[11]],convex_radius,density,o[12:15],[o[0:3],o[4:7],o[8:11]])
             else:mass=rounded_polygon_cylinder(g['a'][:3],g['b'][:3],g['a'][3],convex_radius,density)
         else:mass=mass_from_geometry(kind,g,density)
+    effective_flags=default_flags if flags is None else flags
+    # Native general Convex uses padded vertexEdges for SIMD layouts.
+    # Reference corpus: flags 323/2371/2115, every padding entry equals
+    # the last actual incident edge. Flags 67 (unoptimized) stay unpadded.
+    # Do this at the serialization boundary, not in the geometric hull.
+    edges=list(g['vertexEdges'])
+    if kind=='Convex' and edges and effective_flags & (256|2048):
+        if len(edges)!=len(g['vertices']):raise ValueError('Unexpected Convex vertexEdges length')
+        edges.extend([edges[-1]]*((-len(edges))%4))
+    # The two original unrounded Box records with flags 2243 use 128,
+    # unlike the normal 2499 layout (127). Preserve that imported variant.
+    faces=[(i,n,128) for i,n,_ in g['faces']] if kind=='Box' and effective_flags==2243 else g['faces']
     rows={
       'vertices':[dict(zip(('$.x','$.y','$.z'),v)) for v in g['vertices']],
       'planes':[{'$[%d]'%i:x for i,x in enumerate(v)} for v in g['planes']],
-      'faces':[dict(zip(('$.firstIndex','$.numIndices','$.minHalfAngle'),v)) for v in g['faces']],
+      'faces':[dict(zip(('$.firstIndex','$.numIndices','$.minHalfAngle'),v)) for v in faces],
       'indices':[{'$':v} for v in g['indices']],
-      **{k:[dict(zip(('$.faceIndex','$.edgeIndex'),v)) for v in g[k]] for k in ('faceLinks','vertexEdges')}}
-    row={'$.type':typ,'$.dispatchType':2,'$.flags':default_flags if flags is None else flags,'$.numShapeKeyBits':0,'$.convexRadius':convex_radius,'$.userData':user_data,'$.properties.properties':0,'$.maxAllowedPenetration':max_penetration}
+      **{k:[dict(zip(('$.faceIndex','$.edgeIndex'),v)) for v in (edges if k=='vertexEdges' else g[k])] for k in ('faceLinks','vertexEdges')}}
+    row={'$.type':typ,'$.dispatchType':2,'$.flags':effective_flags,'$.numShapeKeyBits':0,'$.convexRadius':convex_radius,'$.userData':user_data,'$.properties.properties':0,'$.maxAllowedPenetration':max_penetration}
     for k,v in rows.items():row['$.hull.'+k]=b.array(tid,'$.hull.'+k,v)
     for k in ('obb','a','b'):
         if k in g:row.update({'$.%s[%d]'%(k,i):v for i,v in enumerate(g[k])})

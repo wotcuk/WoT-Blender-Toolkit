@@ -54,7 +54,7 @@ def resolved(root, owner, kind, region=-1):
             # unmodified native defaults remain for those unavailable fields.
             continue
         item_key=havok_profile_ui.field_key(p,field)
-        raw=root.get(item_key,p['values'][field])
+        raw=havok_profile_ui.read_field(root,p,field,p['values'][field])
         value=float(raw)
         if not math.isfinite(value):
             raise ValueError('Non-finite '+kind+' profile field '+item_key)

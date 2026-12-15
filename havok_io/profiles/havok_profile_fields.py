@@ -36,3 +36,18 @@ def coerce(value, exemplar):
         if int(value)!=value:raise ValueError('Integer profile value required')
         return int(value)
     return float(value)
+
+# UI-only unlimited sentinel: never serialize -1 to hknpMaterial.
+CONTACT_IMPULSE_UNLIMITED=BASE['dynamic_contact']['$.maxContactImpulse']
+def impulse_ui(value):
+    value=float(value)
+    return -1.0 if value==CONTACT_IMPULSE_UNLIMITED else value
+def impulse_native(value):
+    value=float(value)
+    if value==-1.0:return CONTACT_IMPULSE_UNLIMITED
+    if not math.isfinite(value) or value<0 or value>3.4028234663852886e38:raise ValueError('Max Contact Impulse must be nonnegative or -1 (Unlimited)')
+    return value
+def field_ui(field,value):
+    return impulse_ui(value) if field=='maxContactImpulse' else value
+def field_native(field,value):
+    return impulse_native(value) if field=='maxContactImpulse' else value

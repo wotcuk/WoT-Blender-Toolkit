@@ -44,6 +44,8 @@ If you find any bugs in ✅ cases, please be sure to report them. There is no ne
 
 ⚠️ Wwise and the .bnk editor (including those within sequences and prefabs) have not been sufficiently tested; a simple tree structure works in-game, but 3D audio has not yet been tested.
 
+❌ Not all of the sub-editors within the Wwise editor are complete (Position Paths, Action Exceptions, FX/Plugin Parameters, Decision Routing, State Groups, etc.), and detailed usage instructions are not yet available.
+
 ❌ VFX and EFF (import-export-editor) are not yet fully working.
 
 ❌ The physical track system in the chassis editor has not been resolved and remains unusable for now.

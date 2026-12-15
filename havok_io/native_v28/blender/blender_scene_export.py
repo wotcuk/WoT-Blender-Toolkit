@@ -86,6 +86,8 @@ def surface_shapes(root,objects,bodies,deps,selected,motion_type,*,frame=None):
                 if b is None or b not in bodies:raise ValueError('Surface needs an explicit Static Body')
                 if getattr(me,'materials',()):raise ValueError('Surface Blender material slots require native profile mapping')
                 key='region:%d:%d'%(n,rid);g=dict(kind='CompressedMesh',vertices=[],faces=[],tags=[],interior=[],max_vertex_error=.001,convex_radius=0,user_data=0)
+                from ..havok_collision_overrides import region_value
+                g.update(region_value(ob,rid))
                 result[b.as_pointer()][key]=g;metadata[key]=(ob,rid);local[rid]=g;lookup[rid]={}
             me.calc_loop_triangles()
             for tri in me.loop_triangles:
@@ -151,8 +153,8 @@ def rigid_asset(module,name,shapes,*,motion_type, mass=10.,material=None,motion=
         from .general_mass import mesh_mass
         for g in shapes.values():
             if g['kind']=='CompressedMesh':
-                g.setdefault('density',1.);g['mesh_mass_policy']='solid'
-                mesh_mass(g['vertices'],g['faces'],g['density'],policy='solid')
+                g.setdefault('density',1.);g.setdefault('mesh_mass_policy','solid_or_hull')
+                mesh_mass(g['vertices'],g['faces'],g['density'],policy=g['mesh_mass_policy'])
     a=static_asset(module,name,shapes,material if motion_type==0 else None)
     b=a['bodies'].pop('static');a['bodies']['body']=b
     if any(g.get('convex_radius',0)>0 for g in shapes.values()):a['allow_experimental_rounded_mass']=True
@@ -215,7 +217,7 @@ def rigid_geometry(root,body,own,regions,frame,deps,selected,motion_type,region_
     def local(points):return (np.asarray(points,float)-pos).tolist()
     for k,g in regions.items():
         g=copy.deepcopy(g)
-        if motion_type:g.update(density=1.,mesh_mass_policy='solid')
+        if motion_type:g.update(density=1.,mesh_mass_policy='solid_or_hull')
         g['vertices']=local(g['vertices']);shapes[k]=g
     for j,o in enumerate(own):
         if o.mode!='OBJECT':raise ValueError('Exit Edit Mode before Convex export')
@@ -351,6 +353,8 @@ def build_modules(root,context):
                 own=ordinary+piece_leaves if preview else own
                 shapes,kwargs,piece_material=rigid_geometry(root,b,own,surf.get(b.as_pointer(),{}),frame,deps,selected,motion_type,region_meta)
                 a=rigid_asset(module,label,shapes,**kwargs)
+                from ..havok_collision_overrides import body_values
+                for row in a['bodies'].values():row.update(body_values(owner))
                 # Pro Part/region bone mapping is existing UI state. Native
                 # collision-only Surface exports without explicit binding stay unchanged.
                 regions=surf.get(b.as_pointer(),{})
@@ -397,6 +401,8 @@ def build_modules(root,context):
                     # Already read in the exact same root frame during hierarchy construction.
                     # The ownership check above still prevents dropped/duplicated meshes.
                 if used!={o.as_pointer() for o in own}:raise ValueError('Unrepresented Convex geometry in dynamic Body')
+                from ..havok_collision_overrides import body_values
+                spec['body_collision']=body_values(owner)
                 mod=fresh.semantic_modules(spec)[0]
                 if multi:pending[module].append((mod,requested_slots,label))
                 else:
@@ -415,8 +421,11 @@ def build_modules(root,context):
                 for j,o in enumerate(own):
                     if o.mode!='OBJECT':raise ValueError('Exit Edit Mode before Convex export')
                     p=extract_objects([o],frame,deps,tag_for_polygon=lambda *_:65535,interior_for_triangle=lambda *_:0)['vertices']
-                    shapes['convex:'+str(j)]=dict(kind='Convex',vertices=p,density=1,convex_radius=0,max_penetration=fresh.DEFAULTS['max_penetration'],flags=fresh.DEFAULTS['convex_flags'])
+                    from ..havok_shape_options import fresh_options
+                    shapes['convex:'+str(j)]=dict(kind='Convex',vertices=p,flags=fresh.DEFAULTS['convex_flags'],**fresh_options(o))
                 a=static_asset(module,'d_stone' if ishelper else 'n_'+module if len(bodies)==1 else label,shapes,material)
+                from ..havok_collision_overrides import body_values
+                for row in a['bodies'].values():row.update(body_values(owner))
                 if ishelper:
                     if surf.get(b.as_pointer()):raise ValueError('ACTIVE helper requires Convex geometry')
                     helpers.append((b,a,motion));continue

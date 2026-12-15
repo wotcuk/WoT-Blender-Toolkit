@@ -5,14 +5,14 @@ Mathematical model, not a confirmed Havok inertia policy. No source binary.
 import math
 import numpy as np
 from .havok_primitive_compiler import poly
-from .havok_mass_compiler import solid
+from .havok_mass_compiler import convex_solid
 
 
 def rounded_convex(vertices, polygons, radius, density=1., *, quadrature=24, expected_volume=None, volume_tolerance=.015):
     r=float(radius);rho=float(density)
     if not math.isfinite(r) or r<0 or not math.isfinite(rho) or rho<=0 or not isinstance(quadrature,int) or not 4<=quadrature<=64:raise ValueError('Invalid radius, density or quadrature')
     g=poly(vertices,polygons);p=np.asarray(g['vertices']);faces=g['polygons'];norm=np.asarray(g['planes'])[:,:3]
-    if not r:return solid(p,[(f[0],f[j],f[j+1]) for f in faces for j in range(1,len(f)-1)],density=rho)
+    if not r:return convex_solid(p,density=rho)
     if expected_volume is not None:
         # Steiner volume is exact for the rounded convex set. Reject this
         # candidate before numerical boundary integration if it cannot match.
@@ -77,7 +77,7 @@ def rounded_convex(vertices, polygons, radius, density=1., *, quadrature=24, exp
             q=a+u[:,None]*(b-a)+((1-u)*v)[:,None]*(c-a);length=np.linalg.norm(q,axis=1);nn=q/length[:,None]
             weights=W*(1-u)*jac/length**3;omega+=2*math.atan2(jac,1+a@b+b@c+c@a);flux(p[i]+r*nn,nn,weights*r*r)
         for a,b in zip(ns,np.roll(ns,-1,axis=0)):spherical_flux(axis,a,b)
-    core=solid(p,[(f[0],f[j],f[j+1]) for f in faces for j in range(1,len(f)-1)])
+    core=convex_solid(p)
     expected=core['volume']+area*r+edge_curvature*r*r+4*math.pi*r**3/3
     if abs(omega-4*math.pi)>1e-6 or not math.isclose(total,expected,rel_tol=2e-6,abs_tol=1e-12):raise ValueError('Normal cone/flux volume verification failed; increase quadrature or inspect geometry')
     center=first/total;Q=second-total*np.outer(center,center);I=rho*(np.trace(Q)*np.eye(3)-Q)

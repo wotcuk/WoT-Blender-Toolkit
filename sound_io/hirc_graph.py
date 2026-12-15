@@ -27,6 +27,7 @@ GRAPH_VERSION = 1
 DIRECT_AUDIO_CONTAINER_TYPES = frozenset((5, 6, 7, 9))
 
 HIRC_TYPE_INFO = {
+    1: ('State', 'Legacy State object'),
     2: ('Sound', 'Audio source / CAkSound'),
     3: ('Action', 'Play, stop, state, switch, RTPC and FX action'),
     4: ('Event', 'Event root and action list'),
@@ -155,23 +156,24 @@ def _var(v):
 
 
 def _prop_value(pid, value):
-    if int(pid) == 0x55:
+    if int(pid) in (0x53,0x55):
         return _u32(value)
     return _f32(value)
 
 
-def _prop_bundle(items, ranged=False):
+def _prop_bundle(items, ranged=False, modulator=False):
     items = list(items or [])
     out = bytearray(_u8(len(items)))
     for it in items:
         out += _u8(it.get('id', 0))
     for it in items:
         pid = int(it.get('id', 0))
+        encode = _u32 if modulator and pid in (0,5) else lambda v: _prop_value(pid,v)
         if ranged:
-            out += _prop_value(pid, it.get('min', 0.0))
-            out += _prop_value(pid, it.get('max', 0.0))
+            out += encode(it.get('min', 0.0))
+            out += encode(it.get('max', 0.0))
         else:
-            out += _prop_value(pid, it.get('value', 0.0))
+            out += encode(it.get('value', 0.0))
     return bytes(out)
 
 
@@ -338,7 +340,7 @@ def _serialize_action(p, bank_id):
     kind_name = str(p.get('kind', 'PLAY')).upper()
     kind = ACTION_KIND_TO_CODE.get(kind_name, int(p.get('kind_code', 0x0400) or 0x0400))
     scope = int(p.get('scope', 3)) & 0xFF
-    out = bytearray(_u16(kind | scope) + _u32(p.get('target_id', 0)) + _u8(1 if p.get('is_bus_target') else 0))
+    out = bytearray(_u16(kind | scope) + _u32(p.get('rtpc_id',p.get('target_id',0)) if kind in (0x1300,0x1400) else p.get('target_id',0)) + _u8(1 if p.get('is_bus_target') else 0))
     out += _prop_bundle(p.get('properties') or [], False) + _prop_bundle(p.get('ranged_properties') or [], True)
     fade = int(p.get('fade_curve_bits', 4))
     if kind == 0x0400:
@@ -354,7 +356,7 @@ def _serialize_action(p, bank_id):
     elif kind == 0x1900:
         out += _u32(p.get('switch_group_id', 0)) + _u32(p.get('switch_id', 0))
     elif kind in (0x1300,0x1400):
-        out += _u32(p.get('rtpc_id', 0)) + _f32(p.get('rtpc_value', 0.0))
+        out += _u8(fade)+_u8(p.get('bypass_transition',0))+_u8(p.get('value_meaning',0))+_f32(p.get('rtpc_value',p.get('value_base',0.0)))+_f32(p.get('value_min',0.0))+_f32(p.get('value_max',0.0))+_var(0)
     elif kind in (0x3100,0x3200):
         out += _u8(1 if p.get('is_audio_device') else 0) + _u8(p.get('slot', 0)) + _u32(p.get('fx_id', 0)) + _u8(1 if p.get('shared') else 0) + _var(0)
     elif kind == 0x3300:
@@ -407,7 +409,7 @@ def _serialize_fx(p, audio_device=False):
 
 
 def _serialize_modulator(p):
-    return _prop_bundle(p.get('properties') or [], False) + _prop_bundle(p.get('ranged_properties') or [], True) + _rtpc(p.get('rtpc'))
+    return _prop_bundle(p.get('properties') or [], False, True) + _prop_bundle(p.get('ranged_properties') or [], True, True) + _rtpc(p.get('rtpc'))
 
 
 def _patch_factory(type_id, p):
@@ -433,11 +435,11 @@ def _patch_factory(type_id, p):
     return bytes(raw)
 
 
-def serialize_object_spec(spec, bank_id=0):
+def _legacy_serialize_object_spec(spec, bank_id=0):
     """Serialize one editor object. Imported scalar overrides patch own payload."""
     spec = dict(spec or {})
     tid = int(spec.get('type_id', 0))
-    if tid < 2 or tid > 22:
+    if tid < 1 or tid > 22:
         raise ValueError('Authorable WoT HIRC type must be 2..22, got %r' % tid)
     # Imported object preservation: field overrides patch this object's original
     # bytes. This is not a donor; it is the exact object the user imported.
@@ -454,9 +456,12 @@ def serialize_object_spec(spec, bank_id=0):
         return bytes(raw)
 
     p = dict(spec.get('params') or {})
+    if tid == 1:
+        props=list(p.get('properties') or [])
+        return _u16(len(props))+b''.join(_u16(x['id']) for x in props)+b''.join(_f32(x['value']) for x in props)
     if tid == 2:
         node = dict(default_node(), **dict(p.get('node') or {}))
-        return _u32(p.get('plugin_id', 0x00010001)) + _u8(p.get('stream_type', 0)) + _u32(p.get('media_id', 0)) + _u32(p.get('media_size', 0)) + _u8(p.get('source_bits', 0)) + serialize_node_base(node)
+        plugin=int(p.get('plugin_id',0x10001)); raw=bytes.fromhex(p.get('plugin_param_hex','') or ''); return _u32(plugin) + _u8(p.get('stream_type', 0)) + _u32(p.get('media_id', 0)) + _u32(p.get('media_size', 0)) + _u8(p.get('source_bits', 0)) + (_u32(len(raw))+raw if plugin&15==2 else b'') + serialize_node_base(node)
     if tid == 3: return _serialize_action(p, bank_id)
     if tid == 4:
         actions = list(p.get('actions') or [])
@@ -476,7 +481,7 @@ def serialize_object_spec(spec, bank_id=0):
                 _children(children) + _u16(len(pl)) + b''.join(_u32(x.get('play_id',0))+_s32(x.get('weight',50000)) for x in pl))
     if tid == 6:
         node=dict(default_node(),**dict(p.get('node') or {})); packages=list(p.get('packages') or []); params=list(p.get('switch_params') or [])
-        out=bytearray(serialize_node_base(node)+_u8(p.get('group_type',1))+_u32(p.get('group_id',0))+_u32(p.get('default_switch',0))+_u8(1 if p.get('continuous_validation') else 0)+_children(p.get('children') or []))
+        out=bytearray(serialize_node_base(node)+_u8(p.get('group_type',0))+_u32(p.get('group_id',0))+_u32(p.get('default_switch',0))+_u8(1 if p.get('continuous_validation') else 0)+_children(p.get('children') or []))
         out += _u32(len(packages))
         for pkg in packages:
             ids=list(pkg.get('node_ids') or []); out += _u32(pkg.get('switch_id',0))+_u32(len(ids))+b''.join(_u32(x) for x in ids)
@@ -502,7 +507,7 @@ def serialize_object_spec(spec, bank_id=0):
     if tid == 14:
         out=bytearray(_u8(1 if p.get('height_spread',True) else 0)+_u8(1 if p.get('cone_enabled') else 0))
         if p.get('cone_enabled'):
-            c=p.get('cone') or {}; out += _f32(c.get('inside_angle',360.0))+_f32(c.get('outside_angle',360.0))+_f32(c.get('outside_volume',0.0))+_f32(c.get('lpf',0.0))+_f32(c.get('hpf',0.0))
+            c=p.get('cone') or {}; out += _f32(c.get('inside_angle',360.0))+_f32(c.get('outside_angle',360.0))+_f32(c.get('outside_volume',0.0))+_f32(c.get('lpf',c.get('lo_pass',0.0)))+_f32(c.get('hpf',c.get('hi_pass',0.0)))
         ctu=list(p.get('curve_to_use') or [0,0,0]+[-1]*16); ctu=(ctu+[-1]*19)[:19]
         for x in ctu: out += _s8(x)
         curves=list(p.get('curves') or []); out += _u8(len(curves))
@@ -514,6 +519,13 @@ def serialize_object_spec(spec, bank_id=0):
     if tid in (19,20,22): return _serialize_modulator(p)
     if tid == 21: return _serialize_fx(p, True)
     raise ValueError('No serializer for HIRC type %d' % tid)
+
+
+def serialize_object_spec(spec, bank_id=0):
+    if spec.get('codec'):
+        from .codec_model import serialize_spec
+        return serialize_spec(spec, bank_id)
+    return _legacy_serialize_object_spec(spec, bank_id)
 
 
 def _stable_id(event_name, role):
@@ -529,13 +541,13 @@ def default_object(type_id, event_name, role=None):
     if type_id==2: p.update({'plugin_id':0x00010001,'stream_type':0,'media_id':0,'media_size':0})
     elif type_id==3: p.update({'kind':'PLAY','scope':3,'target_id':0,'fade_curve_bits':4})
     elif type_id==4: p.update({'actions':[]})
-    elif type_id==5: p.update({'children':[],'playlist':[],'loop_count':1,'avoid_repeat':1,'reset_each_play':True,'global_mode':True})
-    elif type_id==6: p.update({'group_type':1,'group_id':0,'default_switch':0,'children':[],'packages':[],'switch_params':[]})
+    elif type_id==5: p.update({'children':[],'playlist':[],'loop_count':1,'avoid_repeat':0,'reset_each_play':False,'global_mode':True})
+    elif type_id==6: p.update({'group_type':0,'group_id':0,'default_switch':0,'children':[],'packages':[],'switch_params':[]})
     elif type_id==7: p.update({'children':[]})
     elif type_id==9: p.update({'children':[],'layers':[]})
-    elif type_id==14: p.update({'height_spread':True,'curve_to_use':[0,0,0]+[-1]*16,'curves':[{'scaling':2,'points':[{'from':0.0,'to':0.0,'interp':4},{'from':20.0,'to':-0.2,'interp':4},{'from':120.0,'to':-1.0,'interp':4}]}],'rtpc':{'curves':[]}})
+    elif type_id==14: p.update({'height_spread':True,'curve_to_use':[0]*3+[-1]*4+[-2]*12,'curves':[{'scaling':2,'points':[{'from':0.0,'to':0.0,'interp':4},{'from':20.0,'to':-0.2,'interp':4},{'from':120.0,'to':-1.0,'interp':4}]}],'rtpc':{'curves':[]}})
     elif type_id in (16,17): p.update({'plugin_id':0x008B0003,'plugin_param_hex':'0000000000000000','media':[],'rtpc':{'curves':[]},'state':{'properties':[],'groups':[]},'property_values':[]})
-    elif type_id==19: p.update({'properties':[{'id':0,'value':0.0},{'id':2,'value':100.0},{'id':4,'value':2.0},{'id':5,'value':0.0},{'id':9,'value':1.0}],'ranged_properties':[],'rtpc':{'curves':[]}})
+    elif type_id==19: p.update({'properties':[{'id':0,'value':1},{'id':2,'value':100.0},{'id':3,'value':0.0},{'id':4,'value':2.0},{'id':5,'value':0},{'id':7,'value':50.0}],'ranged_properties':[],'rtpc':{'curves':[]}})
     elif type_id==20: p.update({'properties':[{'id':0,'value':0.0},{'id':1,'value':0.0},{'id':10,'value':100.0},{'id':12,'value':100.0},{'id':13,'value':1.0},{'id':14,'value':500.0},{'id':15,'value':100.0},{'id':16,'value':0.0}],'ranged_properties':[],'rtpc':{'curves':[]}})
     elif type_id==21: p.update({'plugin_id':0x00B50007,'plugin_param_hex':'','media':[],'rtpc':{'curves':[]},'state':{'properties':[],'groups':[]},'property_values':[],'effect_slots':[]})
     elif type_id==22: p.update({'properties':[{'id':0,'value':0.0},{'id':17,'value':1000.0},{'id':18,'value':1.0},{'id':19,'value':1.0},{'id':20,'value':0.0}],'ranged_properties':[],'rtpc':{'curves':[]}})
@@ -631,27 +643,31 @@ def create_preset_event_graph(event_name, variants, preset='RANDOM', spatial_3d=
             for i, snd in enumerate(sounds)
         ]
         pp['using_weight'] = not preset.startswith('SEQUENCE')
-        pp['reset_each_play'] = preset == 'RANDOM'  # Retain sequence cursor / no-repeat history across Event posts.
-        pp['global_mode'] = False
+        pp['reset_each_play'] = False  # Retain the runtime cursor and random history across Event posts.
+        pp['global_mode'] = True
+        pp['random_mode'] = 0
     for snd in sounds:
         snd['params']['node']['parent_id'] = playback['object_id']
 
     if spatial_3d:
-        # Position must be 1 (3D Position). 0 is explicitly 'None' and produces
-        # an effectively non-spatialized Event even with positioning_3d=True.
+        # Stage 4 runtime-proven profile: listener-relative spatialization
+        # mode 2 and explicit WoT output bus. Preserve this for Sound children.
         attenuation = default_object(14, event_name, 'preset_distance')
         attenuation['name'] = '3D Distance (120m)'
         attenuation['params']['height_spread'] = True
-        attenuation['params']['curve_to_use'] = [0, 0, 0] + [-1] * 16
+        attenuation['params']['curve_to_use'] = [0]*3 + [-1]*4 + [-2]*12
         attenuation['params']['curves'] = [{'scaling': 2, 'points': [
             {'from': 0.0, 'to': 0.0, 'interp': 4},
-            {'from': 24.0, 'to': -6.0, 'interp': 4},
-            {'from': 120.0, 'to': -96.0, 'interp': 4},
+            {'from': 24.0, 'to': 0.0, 'interp': 4},
+            {'from': 120.0, 'to': -1.0, 'interp': 4},
         ]}]
         pnode = playback['params']['node']
         pnode['positioning_3d'] = True
-        pnode['spatialization_mode'] = 1
+        pnode['spatialization_mode'] = 2
+        pnode['output_bus_id'] = 1137544536
         pnode['attenuation_id'] = attenuation['object_id']
+        for snd in sounds:
+            snd['params']['node'].update(positioning_3d=True, spatialization_mode=2, output_bus_id=1137544536, attenuation_id=attenuation['object_id'])
         objects.append(attenuation)
 
     objects.append(playback)
@@ -743,6 +759,9 @@ def remove_graph_object(graph,index):
         if isinstance(p.get('playlist'),list):
             before=list(p['playlist']); p['playlist']=[x for x in p['playlist'] if int(x.get('play_id',0))!=victim]
             changed = changed or (p['playlist'] != before)
+        if int(o.get('type_id',0))==6 and changed:
+            for pkg in p.get('packages',[]):pkg['node_ids']=[n for n in pkg.get('node_ids',[]) if int(n)!=victim]
+            p['switch_params']=[q for q in p.get('switch_params',[]) if int(q.get('node_id',0))!=victim]
         if changed and o.get('source_payload_hex'):
             o['rebuild_from_controls']=True
     graph['selected']=max(0,min(len(objs)-1,i)) if objs else -1; graph['auto_topology']=False
@@ -890,6 +909,9 @@ def _unlink_sound_from_parent(objects, sound_id, parent_id):
         pp['children'] = after
         if parent.get('source_payload_hex'):
             parent['rebuild_from_controls'] = True
+    if int(parent.get('type_id',0)) == 6:
+        for pkg in pp.get('packages',[]):pkg['node_ids']=[n for n in pkg.get('node_ids',[]) if int(n)!=sid]
+        pp['switch_params']=[q for q in pp.get('switch_params',[]) if int(q.get('node_id',0))!=sid]
     if int(parent.get('type_id',0)) == 5:
         playlist = [dict(x) for x in (pp.get('playlist') or [])]
         new_playlist = [x for x in playlist if (int(x.get('play_id',0)) & 0xffffffff) != sid]
@@ -1025,7 +1047,7 @@ def graph_to_hirc_objects(graph,bank_id,media_by_variant=None):
                 if plugin is not None: p['plugin_id']=plugin
                 media_patch=(mid,msize,plugin)
         payload=serialize_object_spec(s,bank_id=bank_id)
-        if media_patch is not None and s.get('source_payload_hex') and not s.get('rebuild_from_controls'):
+        if media_patch is not None and not s.get('codec') and s.get('source_payload_hex') and not s.get('rebuild_from_controls'):
             if len(payload)<13: raise ValueError('Imported Sound payload is too short for media remap')
             mid,msize,plugin=media_patch; raw=bytearray(payload)
             if plugin is not None: raw[0:4]=_u32(plugin)
@@ -1033,7 +1055,7 @@ def graph_to_hirc_objects(graph,bank_id,media_by_variant=None):
         # Play/Load-bank style imported Actions carry their source bank id. When
         # bundling the user's own graph into a different bank, retarget that
         # field to the output bank. Source-bank override keeps the same id.
-        if tid==3 and s.get('source_payload_hex') and not s.get('rebuild_from_controls') and len(payload)>=14 and str(p.get('kind','')).upper()=='PLAY':
+        if tid==3 and not s.get('codec') and s.get('source_payload_hex') and not s.get('rebuild_from_controls') and len(payload)>=14 and str(p.get('kind','')).upper()=='PLAY':
             original_bank=int(p.get('bank_id',0) or 0)&0xffffffff
             if original_bank and original_bank!=int(bank_id)&0xffffffff:
                 raw=bytearray(payload); raw[10:14]=_u32(bank_id); payload=bytes(raw)
@@ -1078,7 +1100,9 @@ def _node_from_semantic(nb):
 
 def _params_from_semantic(tid,d):
     d=d or {}; p={}
-    if tid==2:
+    if tid==1:
+        p={'properties':copy.deepcopy(d.get('properties') or [])}
+    elif tid==2:
         p={'plugin_id':d.get('plugin_id',0x10001),'stream_type':d.get('stream_type',0),'media_id':d.get('source_id',0),'media_size':d.get('in_memory_size',0),'source_bits':d.get('source_bits',0),'node':_node_from_semantic(d.get('node_base'))}
     elif tid==3:
         p={'kind_code':d.get('kind_code',0x400),'scope':d.get('scope',3),'target_id':d.get('target_id',0),'is_bus_target':d.get('is_bus_target',False),'properties':_decoded_prop_items(d.get('properties'),False),'ranged_properties':_decoded_prop_items(d.get('ranged'),True),'fade_curve_bits':d.get('fade_curve_bits',4),'bank_id':d.get('bank_id',0),'bank_type':d.get('bank_type',0)}
@@ -1091,7 +1115,7 @@ def _params_from_semantic(tid,d):
     elif tid==5:
         p={'node':_node_from_semantic(d.get('node_base')),'loop_count':d.get('loop_count',1),'loop_mod_min':d.get('loop_mod_min',0),'loop_mod_max':d.get('loop_mod_max',0),'transition_time':d.get('transition_time',0.0),'transition_mod_min':d.get('transition_mod_min',0.0),'transition_mod_max':d.get('transition_mod_max',0.0),'avoid_repeat':d.get('avoid_repeat',1),'transition_mode':d.get('transition_mode',0),'random_mode':d.get('random_mode',0),'mode':d.get('mode',0),'children':list((d.get('children') or {}).get('ids') or []),'playlist':list(d.get('playlist') or [])}; p.update({'using_weight':bool((d.get('flags') or {}).get('using_weight')),'reset_each_play':bool((d.get('flags') or {}).get('reset_each_play')),'restart_backward':bool((d.get('flags') or {}).get('restart_backward')),'continuous':bool((d.get('flags') or {}).get('continuous')),'global_mode':bool((d.get('flags') or {}).get('global'))})
     elif tid==6:
-        p={'node':_node_from_semantic(d.get('node_base')),'group_type':d.get('group_type',1),'group_id':d.get('group_id',0),'default_switch':d.get('default_switch',0),'continuous_validation':d.get('continuous_validation',False),'children':list((d.get('children') or {}).get('ids') or []),'packages':list(d.get('packages') or []),'switch_params':list(d.get('params') or [])}
+        p={'node':_node_from_semantic(d.get('node_base')),'group_type':d.get('group_type',0),'group_id':d.get('group_id',0),'default_switch':d.get('default_switch',0),'continuous_validation':d.get('continuous_validation',False),'children':list((d.get('children') or {}).get('ids') or []),'packages':list(d.get('packages') or []),'switch_params':list(d.get('params') or [])}
     elif tid==7:p={'node':_node_from_semantic(d.get('node_base')),'children':list((d.get('children') or {}).get('ids') or [])}
     elif tid in (8,18):
         p={'override_bus_id':d.get('override_bus_id',0),'device_shareset_id':d.get('device_shareset_id',0),'properties':_decoded_prop_items(d.get('properties'),False),'node':default_node(),'flags':d.get('flags',0),'max_instances':d.get('max_instances',0),'channel_config':(d.get('channel_config') or {}).get('raw',0x3102),'hdr_flags':d.get('hdr_flags',0),'recovery_time':d.get('recovery_time',0),'max_duck_volume':d.get('max_duck_volume',0.0),'ducks':list(d.get('ducks') or []),'fx_slots':list((d.get('fx_owned') or {}).get('slots') or []),'bypass_all_fx':bool((d.get('fx_owned') or {}).get('bypass_all')),'metadata_slots':list((d.get('metadata_owned') or {}).get('slots') or []),'rtpc':{'curves':list((d.get('rtpc') or {}).get('curves') or [])},'state':{'properties':list((d.get('state') or {}).get('properties') or []),'groups':list((d.get('state') or {}).get('groups') or [])}}

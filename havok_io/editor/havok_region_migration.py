@@ -13,7 +13,7 @@ def migrate(root,context):
     old=candidates(root)
     if not old:return 0
     draft=mod.editable_tree(root)
-    if not draft and (not root.get('hk_v37_rigid_resources') or root.get('hk_v37_rigid_resources_destruction')):
+    if not draft and not root.get('hk_v37_rigid_resources'):
         raise ValueError('This native source is protected; Region conversion is not verified for its resource layout')
     rows=author.draft_regions(root);saved_rows=root.get('hk_author_regions');plan=[];seen=set()
     for ob in old:

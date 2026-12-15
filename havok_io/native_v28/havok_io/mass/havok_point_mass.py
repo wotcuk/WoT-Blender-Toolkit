@@ -12,6 +12,10 @@ def point_mass(vertices,density,radius,policy):
     p=np.asarray(vertices,float);rho=float(density);r=float(radius)
     if p.ndim!=2 or p.shape[1]!=3 or len(p)<2 or not np.isfinite(p).all() or not np.isfinite(rho) or rho<=0 or not np.isfinite(r) or r<0:raise ValueError('Invalid point mass inputs')
     k=policy['point_mass']
+    if k=='capsule' and set(policy)=={'point_mass'}:
+        if len(p)!=2 or r<=0:raise ValueError('Capsule requires two distinct endpoints and a positive radius')
+        from ..general_mass import geometry_mass
+        return geometry_mass('Convex',dict(vertices=p),rho,r,min(.001,r))
     if k=='aabb' and set(policy)=={'point_mass','include_radius'}:
         if type(policy['include_radius'])!=bool:raise ValueError('Invalid point AABB radius option')
         size=np.maximum(np.ptp(p,axis=0)+(2*r if policy['include_radius'] else 0),2**-20)
@@ -28,6 +32,7 @@ def point_mass(vertices,density,radius,policy):
 def select_policy(vertices,density,radius,target,center_step):
     p=np.asarray(vertices,float);rank=np.linalg.matrix_rank(p-p.mean(0),tol=max(np.ptp(p,axis=0).max()*3e-6,1e-7))
     candidates=[dict(point_mass='aabb',include_radius=b) for b in ([False,True] if radius else [False])]
+    if rank==1 and len(p)==2 and radius>0:candidates.insert(0,dict(point_mass='capsule'))
     if rank==2:candidates.extend(dict(point_mass='planar',thickness=t) for t in (.0001,.001,.005,.0075,.01))
     elif rank==3:candidates.extend(dict(point_mass='hull',include_radius=b) for b in ([False,True] if radius else [False]))
     best=None

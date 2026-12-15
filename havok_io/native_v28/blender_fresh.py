@@ -78,6 +78,9 @@ def semantic_modules(spec):
             if 'surface_geometry' in p:
                 g=copy.deepcopy(p['surface_geometry']);g.update(density=mp['$.density'],mesh_mass_policy='solid');a['shapes'][sid]=g
             else:a['shapes'][sid]=dict(kind='Convex',vertices=p['points'],density=mp['$.density'],convex_radius=0,max_penetration=d['max_penetration'],flags=d['convex_flags'])
+            if p.get('shape_options'):
+                a['shapes'][sid].update(p['shape_options'])
+                if p['shape_options'].get('convex_radius'):a['allow_experimental_rounded_mass']=True
         else:
             if matlist[i-1] is not None:raise ValueError('Intermediate group cannot use leaf material')
             a['shapes'][sid]=dict(kind='Compound',instances=[{'shape':'part:'+str(j)} for j in children[i]],mass_policy='sum_nonoverlapping')
@@ -91,12 +94,15 @@ def semantic_modules(spec):
     if not single:a['shapes']['root']=dict(kind='Compound',instances=[{'shape':'part:'+str(j)} for j in children[0]],mass_policy='sum_nonoverlapping')
     a['materials']['contact']=profile(d['static_contact'],spec.get('material'))
     a['bodies']['static']=dict(d['static_body'],name='n_'+module,shape=root_shape,motionType=0,material='contact',motion=None,mass=-1,body_flags=d['body_flags'])
+    from ..havok_collision_overrides import validate_body
+    a['bodies']['static'].update(validate_body(spec.get('body_collision',{})))
     if mt=='STATIC':return [dict(name=module,collision=a,physics=copy.deepcopy(a))]
     # The native resource module may already carry its n_ prefix (e.g. n_wood0_1).
     if module.startswith('n_'):a['bodies']['static']['name']=module
     # AUTO remains contact-only. Explicit Pro pairs may use a virtual breakable link.
     dynamic=copy.deepcopy(a);dynamic['materials']['contact']=profile(d['dynamic_contact'],spec.get('material'));dynamic['motions']['motion']=profile(d['motion'],spec.get('motion'))
     dynamic['bodies']={'dynamic':dict(d['dynamic_body'],name=name,shape=root_shape,motionType=2,material='contact',motion='motion',mass=1.0 if spec.get('pro_piece_mass') else float(spec['mass']),body_flags=d['body_flags'],positionW=1,linearVelocity=list(spec.get('linear_velocity',(0,0,0))),angularVelocity=list(spec.get('angular_velocity',(0,0,0))))}
+    dynamic['bodies']['dynamic'].update(validate_body(spec.get('body_collision',{})))
     # Pro Fracture only: leaf mass (kg) or density * solid hull volume.
     # Total Body mass is the sum of physical leaves, never a UI override.
     # Intermediate groups have no independent mass and are not counted twice.

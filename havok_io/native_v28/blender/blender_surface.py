@@ -54,6 +54,40 @@ def _attr(mesh,name,optional=False):
     if a is None or a.domain!='FACE' or a.data_type!='INT' or len(a.data)!=len(mesh.polygons):raise ValueError('Missing or invalid FACE integer attribute '+name)
     return [int(x.value) for x in a.data]
 
+
+def _validate_material_slots(root,ob,body,rid,materials,slots,model):
+    """Allow identical native profile aliases across Collision/Physics tables.
+
+    Keep the Body's original profile identity; the live Region selector is
+    resolved separately by collect(). No mesh/material/face-tag mutation.
+    """
+    label='%s / Region %s'%(ob.name,rid)
+    if body.get('hk_author_draft'):
+        raise ValueError(label+': draft Surface material slot requires Body profile migration')
+    rec=json.loads(body['hk_editor_record']);expected=tuple(rec.get('material') or ())
+    if len(expected)!=2:raise ValueError(label+': missing native Body contact profile')
+    baseline=native_row(model,expected,'hknpMaterial')
+    for slot in sorted(slots):
+        if not 0<=slot<len(materials) or materials[slot] is None:raise ValueError(label+': invalid Surface material slot')
+        mat=materials[slot]
+        if mat.get('wot_havok_normal_new') or mat.get('wot_havok_virtual_material') or mat.get('wot_havok_import_group')!=root.get('wot_havok_import_group'):
+            raise ValueError(label+': Surface material slot requires Body profile migration')
+        ident=(mat.get('wot_havok_item'),mat.get('wot_havok_element'))
+        if ident!=expected:
+            if any(type(x) is not int for x in ident):raise ValueError(label+': unbound native material slot')
+            other=native_row(model,ident,'hknpMaterial')
+            # Includes all reflected native fields and reference IDs, not just
+            # UI friction/restitution. Only exact aliases can be normalized.
+            if baseline!=other:
+                raise ValueError(label+': different native contact profiles in material slots; assign one Body contact profile (slot %d)'%slot)
+        base=json.loads(mat.get('wot_havok_original_fields_json','{}'))
+        if not base:raise ValueError(label+': missing Surface material baseline')
+        for name,value in base.items():
+            prop='hk_physics_'+name
+            if len(prop.encode('utf-8'))>63:prop=prop.encode('utf-8')[:44].decode('utf-8','ignore')+'_'+hashlib.sha256(prop.encode('utf-8')).hexdigest()[:16]
+            if mat.get(prop)!=value:raise ValueError(label+': edited Blender material requires Body profile migration: '+name)
+
+
 def surface_adapter(root,depsgraph,model):
     obs=top.descendants(root);bodies=[o for o in obs if o.get('hk_editor_kind')=='BODY'];bodyids={};native={};authors={}
     for b in bodies:
@@ -112,13 +146,11 @@ def surface_adapter(root,depsgraph,model):
                 regions=[int(fixed)]*len(me.polygons);decoded=[decode(c) for c in _attr(me,'hk_v93_face_group')]
                 tags=[v[0] for v in decoded];interior=[v[1] for v in decoded];second=[v[2] for v in decoded];preserve=True
             if not regions:raise ValueError('Empty Surface')
-            # Existing source material slots are Body-level profiles. Until full
-            # material-slot migration is implemented, never ignore mixed slots.
+            # Region ownership is authoritative. Different Blender slot indices
+            # may refer to byte-identical native materials in separate systems.
+            # Validate every USED slot rather than rejecting the slot count.
             slots=defaultdict(set)
             for i,p in enumerate(me.polygons):slots[regions[i]].add(getattr(p,'material_index',0))
-            if any(len(v)>1 for v in slots.values()):raise ValueError('Mixed contact material slots within a region unsupported')
-            # Body contact profile and raw primitive tag are different fields.
-            # Do not silently ignore changes made via Blender material slots.
             materials=getattr(me,'materials',())
             specs={}
             for rid in sorted(set(regions)):
@@ -133,18 +165,7 @@ def surface_adapter(root,depsgraph,model):
                 else:b=bodyids.get(owner);target=b;s=explicit
                 if b is None:raise ValueError('Unknown Surface region owner '+str(rid))
                 if materials:
-                    slot=next(iter(slots[rid]))
-                    if not 0<=slot<len(materials) or materials[slot] is None:raise ValueError('Invalid Surface material slot')
-                    mat=materials[slot]
-                    if b.get('hk_author_draft') or mat.get('wot_havok_normal_new') or mat.get('wot_havok_virtual_material') or mat.get('wot_havok_import_group')!=root.get('wot_havok_import_group'):raise ValueError('Surface material slot requires Body profile migration')
-                    rec=json.loads(b['hk_editor_record']);expected=rec.get('material')
-                    if [mat.get('wot_havok_item'),mat.get('wot_havok_element')]!=expected:raise ValueError('Changed Surface material assignment requires Body profile migration')
-                    base=json.loads(mat.get('wot_havok_original_fields_json','{}'))
-                    if not base:raise ValueError('Missing Surface material baseline')
-                    for name,value in base.items():
-                        prop='hk_physics_'+name
-                        if len(prop.encode('utf-8'))>63:prop=prop.encode('utf-8')[:44].decode('utf-8','ignore')+'_'+hashlib.sha256(prop.encode('utf-8')).hexdigest()[:16]
-                        if mat.get(prop)!=value:raise ValueError('Edited Surface material requires Body profile migration')
+                    _validate_material_slots(root,ob,b,rid,materials,slots[rid],model)
                 if set(s)-{'convex_radius','user_data','max_vertex_error','interior_default','allow_degenerate','density','shape_mass_cache','mass_thickness','mesh_mass_policy','imported_shape_properties'} or not {'convex_radius','user_data','max_vertex_error','interior_default'}<=set(s):raise ValueError('Missing or unsupported Surface template')
                 if type(s['interior_default'])!=int or s['interior_default'] not in (0,1):raise ValueError('Invalid interior default')
                 if not math.isfinite(s['max_vertex_error']) or s['max_vertex_error']<=0:raise ValueError('Invalid Surface quantization tolerance')
@@ -156,6 +177,8 @@ def surface_adapter(root,depsgraph,model):
                 if not math.isfinite(det) or det==0:raise ValueError('Singular Surface transform')
                 if s['convex_radius'] and not top.np.allclose(top._matrix(transform)[:3,:3].T@top._matrix(transform)[:3,:3],top.np.eye(3),atol=2e-6,rtol=0):raise ValueError('Scaled rounded Surface unsupported')
                 opt={k:v for k,v in s.items() if k!='interior_default'}
+                from ..havok_collision_overrides import region_value
+                opt.update(region_value(ob,rid))
                 if gkey not in groups:groups[gkey]=(opt,dict(kind='CompressedMesh',vertices=[],faces=[],tags=[],interior=[],**opt))
                 prev,g=groups[gkey]
                 if prev!=opt:raise ValueError('Conflicting Surface region templates')

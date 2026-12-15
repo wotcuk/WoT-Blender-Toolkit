@@ -41,6 +41,21 @@ def compile_modules(modules):
     """
     modules=list(modules);names=[x['name'] for x in modules]
     if not names or len(set(names))!=len(names) or any(not isinstance(n,str) or not n or '\0' in n for n in names):raise ValueError('Invalid/duplicate module names')
+    original_modules=modules
+    from .native_auto_primitive import optimize,requires_polygon
+    modules=[];primitive_reports={}
+    for mod in original_modules:
+        curved=not any(requires_polygon(mod[r]) for r in ROLES if r in mod)
+        planar=not any(mod[r].get('destruction') or any(b['motionType']!=0 for b in mod[r]['bodies'].values()) for r in ROLES if r in mod)
+        new=dict(mod)
+        for role in ROLES:
+            if role in mod:
+                new[role],primitive_reports[mod['name'],role]=optimize(mod[role],curved=curved,planar=planar)
+        modules.append(new)
+    return _compile_modules(modules, names, primitive_reports, original_modules)
+
+
+def _compile_modules(modules,names,primitive_reports,original_modules):
     jobs=[];union={'shapes':{},'bodies':{},'allow_schema_extension':True}
     for mod in modules:
         if set(mod)-({'name'}|set(ROLES)) or not ('collision' in mod or 'physics' in mod):raise ValueError('Module requires collision or physics resource')
@@ -57,10 +72,15 @@ def compile_modules(modules):
                 d=union.setdefault('destruction',{'owners':{}});d['owners'].update({(idx,k):v for k,v in a['destruction']['owners'].items()})
                 for key in ('meshes','debris','world_filter'):
                     if a['destruction'].get(key):d[key]=True
-    schema=choose_schema(union,with_report=True)
+    try:schema=choose_schema(union,with_report=True)
+    except ValueError:
+        if any(primitive_reports.values()):
+            print('[Havok Auto Primitive] Conversion skipped: shared native TYPE schema unavailable; preserving original shapes.')
+            return _compile_modules(original_modules,names,{},original_modules)
+        raise
     combined=None;by={n:{} for n in names};reports={n:{} for n in names}
     for name,role,a in jobs:
-        raw,report=compile_asset(a,_shared_schema=schema);m=ser.decode(raw);src=inventory(m)
+        raw,report=compile_asset(a,_shared_schema=schema);report['auto_primitives']=primitive_reports.get((name,role),{});m=ser.decode(raw);src=inventory(m)
         if len(src)!=1:raise ValueError('Expected one compiled variant')
         if combined is None:combined={k:copy.deepcopy(m[k]) for k in ('types','meta','layouts')};combined.update(records={},order=[])
         # All graphs use the identical TYPE declaration set, and only ITEM refs

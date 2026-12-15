@@ -48,12 +48,17 @@ def _zip_locator(archive, member):
 def locator_label(loc):
     if not loc:
         return ''
+    if loc.get('kind') == 'blend_media':
+        return loc.get('label') or loc.get('text','')
     if loc.get('kind') == 'zip':
         return '%s::%s' % (loc.get('archive',''), loc.get('member',''))
     return loc.get('path','')
 
 
 def read_locator(loc):
+    if loc.get('kind') == 'blend_media':
+        from .unified_bank import unpack_media
+        return unpack_media(loc)
     if loc.get('kind') == 'file':
         return Path(loc['path']).read_bytes()
     if loc.get('kind') == 'zip':

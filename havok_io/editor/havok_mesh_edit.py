@@ -133,6 +133,14 @@ def validate_interior(ob,bm,edit):
     if la is None or lb is None:return
     mixed=[f for f in bm.faces if f[la]!=f[lb]]
     if not mixed:return
+    from .havok_editor_ui import root_of
+    root=root_of(ob)
+    if root is not None and root.get('hk_v99_editable_import'):
+        # New imports materialize mixed quads before editing. If a topology
+        # operation still copies a mixed code to a non-quad, the live writer
+        # uses the first bit and reports the ambiguous faces. Do not block
+        # ordinary triangles/n-gons here or touch the live geometry.
+        return
     fid=bm.faces.layers.int.get(FID);vid=bm.verts.layers.int.get('wot_havok_origin_id')
     source={}
     if fid is not None and vid is not None and ob.get('wot_havok_normal_meta_text'):

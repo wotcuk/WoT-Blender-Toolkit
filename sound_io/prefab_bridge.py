@@ -88,8 +88,8 @@ def _execution_media(bank, event_id):
     return out
 
 
-def make_import_record_by_id(event_name, event_id, locator):
-    bank = bank_from_locator(locator)
+def make_import_record_by_id(event_name, event_id, locator, bank=None):
+    bank = bank if bank is not None else bank_from_locator(locator)
     event_id = int(event_id) & 0xFFFFFFFF
     obj = bank.object_map().get(event_id)
     if obj is None or obj.type_id != 4:
@@ -216,7 +216,7 @@ def ensure_editable_variants(collection, event_name):
     if rec.get('source'):
         bank = bank_from_locator(rec['source'])
 
-    if not variants and bank is not None:
+    if not variants and bank is not None and not rec.get('hirc_graph') and (rec.get('source') or {}).get('kind')!='blend_media':
         items = _execution_variants(bank, int(rec.get('source_event_id') or rec.get('event_id') or fnv1_32(event_name)))
         variants = []
         for item in items:
@@ -236,9 +236,11 @@ def ensure_editable_variants(collection, event_name):
     if bank is not None:
         root = _imported_variant_dir()
         media = bank.media()
-        authored = _execution_variants(bank, int(rec.get('source_event_id') or rec.get('event_id') or fnv1_32(event_name)))
+        authored = [] if (rec.get('source') or {}).get('kind')=='blend_media' else _execution_variants(bank, int(rec.get('source_event_id') or rec.get('event_id') or fnv1_32(event_name)))
         by_mid = {int(x['media_id']): x for x in authored}
         for i, variant in enumerate(variants):
+            if variant.get('kind') != 'IMPORTED_WEM':
+                continue
             mid = int(variant.get('original_media_id') or variant.get('media_id') or variant.get('source_media_id') or 0)
             if not mid:
                 continue
@@ -326,8 +328,6 @@ def remove_variant(collection, event_name, index=None):
     variants = variants_from_record(rec)
     if not variants:
         return rec
-    if len(variants) <= 1:
-        raise RuntimeError('The last variant cannot be removed; remove the whole Event instead')
     if index is None:
         index = int(rec.get('selected_variant', 0) or 0)
     index = max(0, min(len(variants) - 1, int(index)))

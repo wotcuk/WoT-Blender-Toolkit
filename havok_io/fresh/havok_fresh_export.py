@@ -135,7 +135,7 @@ def _convex_groups(root,body,*,point_reader=None):
         if raw_index is None:raw_index=_index_from_record(owner)
         output.append(dict(name=str(owner.get('hk_fresh_part_name') or owner.get('hk_author_label') or _record(owner).get('name') or owner.name),
                            points=point_list, bone_index=raw_index, bone_name=str(owner.get('hk_fresh_bone_name') or ''),source=owner.name,
-                           profile_object=owner,profile_region=-1))
+                           profile_object=owner,profile_region=-1,shape_object=meshes[0] if len(meshes)==1 else None))
     return output
 
 
@@ -408,6 +408,12 @@ def blender_spec(root, body_override=None, *, parts_override=None, native_author
            'parent':p.get('parent',0)} for p in parts]
     for out,p in zip(data,parts):
         if 'surface_geometry' in p:out['surface_geometry']=p['surface_geometry']
+        elif native_authoring and p.get('shape_object') is not None:
+            from .havok_shape_options import fresh_options
+            q=fresh_options(p['shape_object']);out['shape_options']={k:q[k] for k in ('convex_radius','max_penetration')}
+        elif native_authoring and p.get('profile_region',-1)>=0:
+            from .havok_collision_overrides import region_value
+            out['shape_options']=region_value(p['profile_object'],p['profile_region'])
     if use_part_masses:
         for out,p in zip(data,parts):
             if not p.get('intermediate'):

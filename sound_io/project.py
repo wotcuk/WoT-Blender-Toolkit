@@ -387,10 +387,10 @@ def _event_closure_objects(graph, root_id, owner_name=None):
     return [copy.deepcopy(o) for o in objects if _oid(o) in active]
 
 
-def bank_graph_from_project(collection):
+def bank_graph_from_project(collection, project=None):
     """Merge every Event graph into one deduplicated Pro/Bank graph."""
     from .hirc_graph import ensure_record_graph
-    project = load_project(collection)
+    project = load_project(collection) if project is None else project
     events = project.setdefault('events', {})
     merged = []
     index = {}
@@ -399,7 +399,9 @@ def bank_graph_from_project(collection):
     changed_records = False
     for name, raw in list(events.items()):
         rec = dict(raw or {})
-        rec, graph = ensure_record_graph(rec, name, variants_from_record(rec))
+        graph=rec.get('hirc_graph')
+        if not graph or graph.get('auto_topology'):
+            rec, graph = ensure_record_graph(rec, name, variants_from_record(rec))
         if rec != raw:
             events[name] = rec; changed_records = True
         root = int(graph.get('root_event_id', rec.get('event_id', 0)) or 0) & 0xFFFFFFFF
@@ -412,21 +414,21 @@ def bank_graph_from_project(collection):
             owners.setdefault(str(key[1]), [])
             if name not in owners[str(key[1])]:
                 owners[str(key[1])].append(name)
-            candidate = copy.deepcopy(obj)
+            candidate = obj
             # Imported Event payloads do not carry Wwise string names. The
             # per-Event graph therefore starts with a technical label such as
             # `Event 1319618057`. In Bank/Pro mode the project key is the
             # authoritative callable Event name and must be what the user sees
             # and what APPLY writes back.
             if _tid(candidate) == 4 and _oid(candidate) == root:
-                candidate['name'] = str(name)
+                candidate=dict(candidate,name=str(name))
             if key not in index:
-                index[key] = len(merged); merged.append(candidate)
+                index[key] = len(merged); merged.append(copy.deepcopy(candidate))
             else:
                 # Prefer an explicitly rebuilt/edited instance over preserved raw.
                 current = merged[index[key]]
                 if candidate.get('rebuild_from_controls') and not current.get('rebuild_from_controls'):
-                    merged[index[key]] = candidate
+                    merged[index[key]] = copy.deepcopy(candidate)
                 elif _tid(candidate) == 4 and _oid(candidate) == root:
                     # Event names are project metadata, not HIRC payload bytes.
                     merged[index[key]]['name'] = str(name)
@@ -535,6 +537,9 @@ def apply_bank_graph(collection, graph):
             role = old_roles.get((_tid(o), _oid(o)))
             if role:
                 o['role'] = role
+        sound_ids={_oid(o) for o in closure if _tid(o)==2}
+        rec['variants']=[v for v in variants_from_record(rec) if not int(v.get('sound_id') or 0) or int(v.get('sound_id') or 0) in sound_ids]
+        rec['selected_variant']=min(int(rec.get('selected_variant',0)),len(rec['variants'])-1)
         rec['hirc_graph'] = local_graph
         rec['hirc_graph_dirty'] = True
         new_events[name] = rec

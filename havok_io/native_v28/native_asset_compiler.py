@@ -96,6 +96,14 @@ def compile_asset(asset, *, _shared_schema=None):
     """Input is JSON-compatible semantic values. Derived fields never read from input.
     Returns bytes + manifest. Failures have no external side effects.
     """
+    primitive_report={}
+    if _shared_schema is None:
+        from .native_auto_primitive import optimize
+        candidate,primitive_report=optimize(asset)
+        if primitive_report:
+            try:choose_schema(candidate,with_report=True)
+            except ValueError:primitive_report={}
+            else:asset=candidate
     asset=copy.deepcopy(asset);name,schema,schema_changes=(_shared_schema if _shared_schema is not None else choose_schema(asset,with_report=True));b=Builder(schema);m=b.m;specs=asset['shapes'];cache={};visiting=set();mass_cache={};shape_caches={};internal_conversions={}
     if not specs or not asset['bodies']:raise ValueError('Shapes and Bodies required')
     def build(sid):
@@ -285,7 +293,7 @@ def compile_asset(asset, *, _shared_schema=None):
         else:
             rho=s['density']
             if k=='CompressedMesh':
-                if r:raise ValueError('Rounded mesh mass not supported')
+                if r and s.get('mesh_mass_policy')!='solid_or_hull':raise ValueError('Rounded mesh mass not supported')
                 from .general_mass import mesh_mass
                 p=mesh_mass(s['vertices'],s['faces'],rho,s.get('mass_thickness',.001),policy=s.get('mesh_mass_policy','solid'))
             elif k=='Sphere':p=prim.mass_from_geometry(k,g,rho)
@@ -334,6 +342,13 @@ def compile_asset(asset, *, _shared_schema=None):
                     if r and not np.allclose(scale,scale[0]):raise ValueError('Nonuniform rounded contact instance')
                     result.append(((v*scale)@R.T+t,r*float(scale[0])))
             return result
+        source=s.get('auto_primitive_contact_source')
+        if source is not None:
+            if asset.get('use_polygon_hull',False):
+                from .havok_io.havok_polygon_hull import polygon_hull
+                original=polygon_hull(source)
+            else:original=rebuild_convex(source)
+            return [(np.asarray(original['vertices'],float),0.)]
         if k not in ('Box','Cylinder','Convex') or o['geometry'].get('planar') or o['geometry'].get('point_only'):raise ValueError('Connection requires solid convex cores')
         return [(np.asarray(o['vertices'],float),o['radius'])]
     # Generate binding properties before the Body mass-cache clone, so that
@@ -532,7 +547,7 @@ def compile_asset(asset, *, _shared_schema=None):
         from .havok_io.havok_stage6_codec import MeshReader
         reader=MeshReader(raw);rec=m['records'][o['ref']];data_col=next(i for i,f in enumerate(b.fields(rec['type'])) if f[3]=='$.data');data_ref=mp[rec['columns'][data_col][0]];shape=next(a for it in reader.items[1:] if it['type']=='hknpCompressedMeshShape' for a in reader.read(it['index']) if reader.ref(a,'data')==data_ref);mesh=next(v for v in reader.meshes() if v['data_item']==data_ref);g=o['geometry'];s=specs[sid];parts=s['parts'];expected={(i,j):(parts[k]['vertices'],parts[k].get('radius',0.),parts[k].get('tag',65535)) for i,group in enumerate(g['groups']) for j,k in enumerate(group)}
         audit=audit_internal(reader,mesh,shape,strict=True,expected=expected,tolerance=s.get('max_vertex_error',.001));internal_audits[sid]=dict(parts=len(audit),sections=len(g['sections']),max_vertex_error=max(v['vertex_error'] for v in audit),max_radius_error=max(v['radius_error'] for v in audit))
-    return raw,dict(auto_drag=auto_drag_report,auto_connections=auto_connection_report,internal_audits=internal_audits,internal_conversions=internal_conversions,schema=name,schema_changes=schema_changes,reference_count=reference_count,items=len(packed['records']),bytes=len(raw),body_count=len(rows),shape_count=len(cache),mass=mass_report,body_order=body_ids,destruction=bool(d),runtime_verified=False)
+    return raw,dict(auto_primitives=primitive_report,auto_drag=auto_drag_report,auto_connections=auto_connection_report,internal_audits=internal_audits,internal_conversions=internal_conversions,schema=name,schema_changes=schema_changes,reference_count=reference_count,items=len(packed['records']),bytes=len(raw),body_count=len(rows),shape_count=len(cache),mass=mass_report,body_order=body_ids,destruction=bool(d),runtime_verified=False)
 
 if __name__=='__main__':
     import argparse

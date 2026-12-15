@@ -9,7 +9,7 @@ from bpy.app.handlers import persistent
 RID='hk_v93_region_id'; KIND='REGION_MESH'; GROUP='hk_v93_face_group'; COLOR='HK Surface Group Color'
 TAG='hk_surface_tag'; INTER='hk_triangle_interior'; SECOND='hk_triangle_interior_second'; REGION='hk_shape_region'
 
-from .havok_region_values import encode,decode,color,apply_membership
+from .havok_region_values import encode,decode,color,apply_membership,split_mixed_quad,uniform_face_code
 
 def ui():
     from . import havok_editor_ui
@@ -68,6 +68,62 @@ def init_region(ob,rid,*,imported=False):
         rgba=color(c)
         for j in p.loop_indices:vals[4*j:4*j+4]=rgba
     ca.data.foreach_set('color',vals);activate_color(me);me.update()
+
+def materialize_mixed_interiors(ob):
+    """New semantic import only: make native mixed quads ordinary editable
+    triangles before the user can change topology. Do not use a beauty
+    diagonal: the two bits belong to the original 0--2 split. All other faces
+    and the mesh's custom data remain in place. Verify the face inventory.
+    """
+    from collections import Counter
+    me=ob.data;codes=read_attr(me,GROUP,0)
+    mixed=[p.index for p,c in zip(me.polygons,codes) if decode(c)[1]!=decode(c)[2]]
+    if not mixed:return 0
+    def cycle(v):
+        v=tuple(v);return min(v[i:]+v[:i] for i in range(len(v)))
+    before=Counter();plans={}
+    for p,c in zip(me.polygons,codes):
+        v=tuple(p.vertices);tag,a,b=decode(c)
+        if a!=b and len(v)==4:
+            rows=split_mixed_quad(v,c);plans[p.index]=(v,rows)
+        else:
+            rows=((v,uniform_face_code(c)),)
+            if a!=b:plans[p.index]=(v,rows)
+        for face,code in rows:before[(cycle(face),code)]+=1
+    bm=bmesh.new()
+    try:
+        bm.from_mesh(me);bm.faces.ensure_lookup_table();bm.verts.index_update()
+        faces={i:bm.faces[i] for i in plans};layer=bm.faces.layers.int.get(GROUP)
+        if layer is None:raise ValueError('Missing Region face group: '+ob.name)
+        for i,(v,rows) in plans.items():
+            f=faces[i]
+            if len(rows)==1:
+                f[layer]=rows[0][1];continue
+            verts={w.index:w for w in f.verts}
+            if set(verts)!=set(v):raise ValueError('Region face mapping changed: '+ob.name)
+            other,_=bmesh.utils.face_split(f,verts[v[0]],verts[v[2]],use_exist=True)
+            expected={cycle(t):code for t,code in rows}
+            for child in (f,other):
+                key=cycle(tuple(w.index for w in child.verts))
+                if key not in expected:raise ValueError('Mixed interior diagonal changed: '+ob.name)
+                child[layer]=expected[key]
+        after=Counter((cycle(tuple(w.index for w in f.verts)),int(f[layer])) for f in bm.faces)
+        if after!=before:raise ValueError('Region split changed geometry or face flags: '+ob.name)
+        bm.to_mesh(me);me.update()
+    finally:bm.free()
+    # Only decoded group codes are authoritative. Refresh all derived values.
+    sync_object(ob,register_groups=False)
+    return len(mixed)
+
+
+def finish_mixed_import(ob):
+    # Update UI group definitions only after the second native compile passes.
+    for code in sorted(set(read_attr(ob.data,GROUP,0))-{0}):add_definition(ob,code)
+    for i in reversed(range(len(ob.hk_v93_groups))):
+        _,a,b=decode(ob.hk_v93_groups[i].code)
+        if a!=b:ob.hk_v93_groups.remove(i)
+    ob.hk_v93_group_index=min(ob.hk_v93_group_index,max(0,len(ob.hk_v93_groups)-1))
+
 
 def group_values(mesh):
     codes=read_attr(mesh,GROUP,0);v=[decode(c) for c in codes]
@@ -205,7 +261,7 @@ def enter_session():
         if area.type=='VIEW_3D' and area.spaces.active.shading.type=='SOLID':area.spaces.active.shading.color_type='VERTEX'
     return None
 
-def sync_object(ob):
+def sync_object(ob,*,register_groups=True):
     me=ob.data;codes=read_attr(me,GROUP,0);tags=[decode(c) for c in codes]
     attr(me,REGION,[int(ob[RID])]*len(codes));attr(me,TAG,[v[0] for v in tags]);attr(me,INTER,[v[1] for v in tags]);attr(me,SECOND,[v[2] for v in tags])
     ca=me.color_attributes.get(COLOR) or me.color_attributes.new(name=COLOR,type='FLOAT_COLOR',domain='CORNER')
@@ -214,7 +270,8 @@ def sync_object(ob):
         rgba=color(c)
         for j in p.loop_indices:vals[4*j:4*j+4]=rgba
     ca.data.foreach_set('color',vals);activate_color(me);me.update()
-    for code in sorted(set(codes)-{0}):add_definition(ob,code)
+    if register_groups:
+        for code in sorted(set(codes)-{0}):add_definition(ob,code)
 
 def finish_session():
     global _edited

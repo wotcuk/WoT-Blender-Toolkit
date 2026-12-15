@@ -104,14 +104,22 @@ def _imported_wem_pcm_path(event_rec, variant):
     from .audio_convert import decode_wem_blob
     source = event_rec.get('source')
     mid = int(variant.get('media_id') or 0)
-    if not source or not mid:
-        raise RuntimeError('Imported variant has no source bank/media ID')
-    bank = bank_from_locator(source)
-    blob = bank.media().get(mid)
+    cached=str(variant.get('audio_path') or '')
+    if os.path.basename(os.path.dirname(cached))=='lazy_wem_v1' and os.path.isfile(cached):
+        blob=Path(cached).read_bytes()
+        if hashlib.sha1(blob).hexdigest()+'.wem'!=os.path.basename(cached):
+            raise RuntimeError('Cached WEM checksum mismatch')
+        bank_id=int((event_rec or {}).get('source_bank_id') or 0)
+    else:
+        if not source or not mid:
+            raise RuntimeError('Imported variant has no source bank/media ID')
+        bank = bank_from_locator(source)
+        blob = bank.media().get(mid)
+        bank_id=int(bank.header.bank_id)
     if blob is None:
         raise RuntimeError('Imported WEM %u is not embedded in source bank' % mid)
     h = hashlib.sha1(blob).hexdigest()[:20]
-    out = os.path.join(_cache_dir('imported_wem_pcm_v1'), '%u_%u_%s.wav' % (int(bank.header.bank_id), mid, h))
+    out = os.path.join(_cache_dir('imported_wem_pcm_v1'), '%u_%u_%s.wav' % (bank_id, mid, h))
     if not os.path.isfile(out):
         decode_wem_blob(blob, out, auto_install=True)
     return out
@@ -356,7 +364,8 @@ def variant_effective_audio_path(event_rec, variant):
         return bake_variant_audio(event_rec, variant)
     if (variant or {}).get('kind') == 'IMPORTED_WEM':
         return variant_source_pcm_path(event_rec, variant)
-    return str((variant or {}).get('audio_path') or (event_rec or {}).get('audio_path') or '')
+    path=str((variant or {}).get('audio_path') or (event_rec or {}).get('audio_path') or '')
+    return variant_source_pcm_path(event_rec,variant) if path.lower().endswith('.wem') else path
 
 
 def variant_edited_duration(event_rec, variant, settings=None):

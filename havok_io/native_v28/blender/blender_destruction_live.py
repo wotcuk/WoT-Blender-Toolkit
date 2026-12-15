@@ -276,7 +276,8 @@ def leaf_shape(model,sid,node,frame,key,shapes,depsgraph):
         from .blender_primitive_import import KINDS,template,fit
         if t not in KINDS:raise ValueError('Unsupported leaf Compound child '+t)
         L=top._matrix(frame.inverted()@ob.evaluated_get(depsgraph).matrix_world)[:3,:3];spec=fit(template(model,sid),pts,top.BASIS@L@top.BASIS.T)
-    shapes[key]=spec;return pts
+    from ..havok_collision_overrides import apply_shape
+    shapes[key]=apply_shape(ob,spec);return pts
 
 def source_connection_options(model, connection, parts):
     """Use explicit geometric settings only, never fit source physics caches.
@@ -375,6 +376,9 @@ def owner_asset(root,model,owner,*,depsgraph=None,palette=None,defer_palette=Fal
                 policy=group_cache_policy(model,pid,source,parts,children) if children else None
                 from ..havok_mesh_edit_policy import adapt_convex
                 spec=adapt_convex(convex_spec(model,p['shape_source'],policy),pts.tolist())
+            if meshes:
+                from ..havok_collision_overrides import apply_shape
+                spec=apply_shape(meshes[0],spec)
             shapes[q['shape']]=spec
             if spec.get('imported_shape_properties') and (not np.allclose(q['translation'],p['translation'],atol=1e-6) or not np.allclose(rotation_matrix(q['rotation']),rotation_matrix(p['rotation']),atol=1e-6)):
                 raise ValueError('Edited Piece transform requires ShapeProperties placement migration')
