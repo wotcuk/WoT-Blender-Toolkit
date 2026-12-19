@@ -454,6 +454,8 @@ def import_tank(context, scn, cache, tank_id, nation, finder):
     col=context.view_layer.active_layer_collection.collection
     mode=str(getattr(scn,'wot_havok_import_mode','PRO'))
     if mode=='NORMAL':mode='PRO'
+    if mode=='PRO':
+        havok_dependencies.require()
     prefix='vehicles/%s/%s/collision_client/'%(nation,tank_id)
     choices=[]
     def picked(options, value):
@@ -679,6 +681,7 @@ def register():
     havok_normal.register()
     # Register file operators BEFORE the optional viewport editor: an RNA
     # property or GPU draw-handler error must not remove the File menu.
+    havok_dependencies.register()
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.VIEW3D_MT_add.append(_wot_havok_add_menu)
@@ -709,6 +712,7 @@ def register():
             traceback.print_exc()
 
 def unregister():
+    havok_dependencies.unregister()
     for part in TANK_PARTS:
         key='wot_havok_import_'+part.lower()
         if hasattr(bpy.types.Scene,key):delattr(bpy.types.Scene,key)

@@ -657,6 +657,9 @@ class WoT_AddonPreferences(bpy.types.AddonPreferences):
             
         layout.prop(self, "wot_mem_target_file")
         
+        if wot_havok is not None:
+            wot_havok.havok_dependencies.draw_preferences(layout)
+
         # --- SHORTCUT CONFIGURATION MENU ---
         layout.separator()
         layout.label(text="Shortcut Configuration:", icon='KEYINGSET')
